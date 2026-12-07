@@ -115,7 +115,9 @@ def _uses_shared_draft_routing(vllm_config: VllmConfig) -> bool:
         SoloSpecSpeculatorConfig,
     )
 
-    config = vllm_config.speculative_config.speculator_config  # type: ignore[union-attr]
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    config = speculative_config.speculator_config
     assert isinstance(config, SoloSpecSpeculatorConfig)
     return config.settings.moe_routing == "shared"
 
