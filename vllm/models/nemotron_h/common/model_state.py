@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Model-runner state of Nemotron-H."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry
+    from vllm.v1.worker.gpu.spec_decode.solospec.config import SoloSpecSpeculatorConfig
 
 
 class NemotronHModelState(MambaHybridModelState):
@@ -38,7 +39,10 @@ class NemotronHModelState(MambaHybridModelState):
             # Imported here: the SoloSpec code is imported only when it is used.
             from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry
 
-            settings = speculative_config.speculator_config.settings  # type: ignore[attr-defined]
+            config = cast(
+                "SoloSpecSpeculatorConfig", speculative_config.speculator_config
+            )
+            settings = config.settings
             if settings.carry_top_k > 0:
                 self.carry = TopKCarry(
                     settings.carry_top_k,
