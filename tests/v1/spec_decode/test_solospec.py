@@ -12,7 +12,7 @@ from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
-from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
+from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
     SETTINGS_FILE,
     SoloSpecSettings,
@@ -51,7 +51,7 @@ def test_row_top_k_matches_torch_without_the_mask_token(top_k, vocab_size):
     # FP32, so that the top k has no ties, whose order torch.topk leaves open.
     logits = torch.randn(5, vocab_size, device="cuda")
     logits[1, MASK] = 30.0
-    carry = SoloSpecCarry(top_k, MASK, True, 5, 0, 5, logits.device)
+    carry = TopKCarry(top_k, MASK, True, 5, 0, 5, logits.device)
 
     carry.observe(logits)
 
@@ -85,7 +85,7 @@ def test_carry_reads_the_verifier_rows_past_the_last_accepted_one(
     num_rejected = torch.tensor([2, 0, 0], dtype=torch.int32, device="cuda")
     logits = torch.randn(9, NemotronHConfig().vocab_size, device="cuda")
     original = logits.clone()
-    carry = SoloSpecCarry(top_k, MASK, carry_last_verify_row, 3, num_steps, 9, "cuda")
+    carry = TopKCarry(top_k, MASK, carry_last_verify_row, 3, num_steps, 9, "cuda")
 
     carry.observe(logits)
     # The sampler's token masks change the logits in place after the carry.
@@ -349,3 +349,26 @@ def test_full_attention_backend_of_its_kind_must_be_flashinfer(backend, refused)
     config.attention_config.backend_per_kind = {KVCacheSpecKind.FULL_ATTENTION: backend}
     unmet = unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
     assert ("the FlashInfer attention backend" in unmet) == refused
+
+
+def test_block_size_and_cpu_offloading_requirements(monkeypatch):
+    """With the adapter's block_size, num_speculative_tokens must be below it.
+    CPU weight offloading must use UVA."""
+    config = create_vllm_config()
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=3
+    )
+    block = "num_speculative_tokens below the adapter's block_size"
+    for block_size, refused in ((None, False), (4, False), (3, True)):
+        settings = SoloSpecSettings(mask_token_id=MASK, block_size=block_size)
+        unmet = unmet_requirements(config, settings)
+        assert any(name.startswith(block) for name in unmet) == refused
+
+    offload = "CPU weight offloading through UVA only"
+    config.offload_config.uva.cpu_offload_gb = 1
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    assert offload in unmet_requirements(config, SoloSpecSettings(mask_token_id=MASK))
+    config.offload_config.uva.cpu_offload_gb = 0
+    assert offload not in unmet_requirements(
+        config, SoloSpecSettings(mask_token_id=MASK)
+    )
