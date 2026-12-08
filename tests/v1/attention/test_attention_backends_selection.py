@@ -26,9 +26,12 @@ from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 
-@pytest.mark.parametrize(("use_replayssm", "expected_blocks"), [(False, 3), (True, 0)])
+@pytest.mark.parametrize(
+    ("use_replayssm", "draft_state_blocks", "expected_blocks"),
+    [(False, 0, 3), (True, 0, 0), (True, 1, 1)],
+)
 def test_replayssm_does_not_reserve_speculative_state_blocks(
-    use_replayssm, expected_blocks
+    use_replayssm, draft_state_blocks, expected_blocks
 ):
     layer = SimpleNamespace(
         get_state_shape=lambda: ((2,),),
@@ -44,6 +47,11 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
             mamba_page_size_padded=None,
             enable_prefix_caching=False,
             use_replayssm=use_replayssm,
+        ),
+        speculative_config=SimpleNamespace(
+            speculator_config=SimpleNamespace(
+                replayssm_draft_state_blocks=draft_state_blocks
+            )
         ),
         num_speculative_tokens=3,
     )

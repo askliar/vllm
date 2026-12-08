@@ -217,6 +217,7 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
             num_speculative_tokens=2,
             max_num_new_slots_for_drafting=0,
             enable_adaptive_verification=False,
+            speculator_config=SimpleNamespace(replayssm_draft_state_blocks=0),
         ),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.NONE,
