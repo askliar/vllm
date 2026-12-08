@@ -91,7 +91,9 @@ class SoloSpecSpeculator(DraftModelSpeculator):
     docstring)."""
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        config = vllm_config.speculative_config.speculator_config  # type: ignore[union-attr]
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        config = speculative_config.speculator_config
         assert isinstance(config, SoloSpecSpeculatorConfig)
         self.adapter_dir = config.adapter_dir
         self.settings = config.settings

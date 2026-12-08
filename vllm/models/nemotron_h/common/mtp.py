@@ -278,7 +278,17 @@ class NemotronHMultiTokenPredictor(nn.Module):
             layer_prefix = f"{prefix}.layers.{i}"
 
             # TODO smor- remove double layers formation
-            common_kwargs = dict(
+            if char == "*":
+                layer_cls: type[
+                    NemotronHMTPAttentionDecoderLayer | NemotronHMTPMoEDecoderLayer
+                ] = NemotronHMTPAttentionDecoderLayer
+            elif char == "E":
+                layer_cls = NemotronHMTPMoEDecoderLayer
+            else:
+                raise NotImplementedError(
+                    f"Pattern char '{char}' in {self.pattern_str} not implemented"
+                )
+            self.layers[str(i)] = layer_cls(
                 config=config,
                 layer_idx=self.mtp_start_layer_idx + i,
                 model_config=draft_model_config,
@@ -289,15 +299,6 @@ class NemotronHMultiTokenPredictor(nn.Module):
                 has_start_projections=is_start_of_step,
                 has_end_norm=is_end_of_step,
             )
-
-            if char == "*":
-                self.layers[str(i)] = NemotronHMTPAttentionDecoderLayer(**common_kwargs)
-            elif char == "E":
-                self.layers[str(i)] = NemotronHMTPMoEDecoderLayer(**common_kwargs)
-            else:
-                raise NotImplementedError(
-                    f"Pattern char '{char}' in {self.pattern_str} not implemented"
-                )
 
         self.make_empty_intermediate_tensors: Callable[..., IntermediateTensors] = (
             make_empty_intermediate_tensors_factory(
