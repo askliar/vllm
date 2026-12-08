@@ -40,10 +40,14 @@ token that the sampler produced; it has no KV yet. Each decode step:
   committed state and store none.
 
 The module docstring of `vllm/v1/worker/gpu/spec_decode/solospec/speculator.py`
-maps these steps to the code. The Nemotron-H draft pass is in
-`vllm/models/nemotron_h/`: with SoloSpec, the model builds Mamba mixers and an
-attention backend for the draft pass, and its draft model adds the adapter's
-low-rank product `(x Aᵀ) Bᵀ` to each adapted layer. Nothing in the target
+maps these steps to the code. `lora.py` in the same folder loads the adapter
+and adds its low-rank product `(x Aᵀ) Bᵀ` to each adapted linear layer. The
+draft model runs copies of the target's decoder layers that share the
+target's weights and forward, with the adapted linear layers wrapped. The
+Nemotron-H draft pass is in `vllm/models/nemotron_h/`: with SoloSpec, the
+model builds an attention backend for the draft pass, and its draft model names
+the layers that an adapter can adapt. `MambaMixer2` runs the read-only pass when
+the layer's metadata sets `read_only_state_indices_d`. Nothing in the target
 changes at run time, and verification runs the target's own layers.
 
 ## Usage
@@ -61,7 +65,7 @@ vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
 - `adapter_path` is the only option: a local folder or a Hugging Face Hub id
   (see [Adapter folder](#adapter-folder)).
 - Set `num_speculative_tokens` to at most the adapter's trained block size
-  minus one.
+  minus one. With `block_size` in `solospec_config.json`, SoloSpec checks it.
 - SoloSpec applies the adapter in the draft pass only, so `--enable-lora` is
   not needed. The adapter's factors, in the model dtype, are the only weights
   that SoloSpec adds (`2 × rank × (inputs + outputs)` bytes for each adapted
@@ -76,23 +80,26 @@ Nemotron-H, or Nemotron-H Omni, whose language model drafts (tested with text
 prompts only). SoloSpec checks the other requirements at startup and names
 every unmet one in one error:
 
-- Tensor, pipeline, data and decode-context parallel size 1, and no expert
-  load balancing: the adapter is applied to whole layers on one device.
+- One GPU: all parallel sizes 1. The adapter is applied to whole layers on one
+  device.
 - No prefix caching (`--no-enable-prefix-caching`): it places recurrent state
   by sequence length, which the draft block changes.
 - No ReplaySSM (`--use-replayssm`).
 - No request LoRA adapters (`--enable-lora`): the draft adapter is trained for
   the unchanged target.
-- No KV transfer connector: the draft block writes temporary KV into the
-  target's cache.
-- No prefetch weight offloading (`offload_backend` `prefetch`, or
-  `offload_group_size` > 0 with `auto`): it moves weights in each decoder
-  layer's forward, and the draft pass runs the Mamba and attention layers
-  without it.
 - The FlashInfer attention backend (the default).
-- No adaptive verification and no local argmax reduction: both read the draft
-  logits in ways that cannot leave out the mask token.
-- In `solospec_config.json`: `mask_token_id` below the vocabulary size.
+- No KV transfer connector: the draft pass runs the attention layers again.
+- No prefetch weight offloading (`offload_backend` `prefetch`, or
+  `offload_group_size` > 0 with `auto`): the adapter factors would stay on the
+  CPU.
+- CPU weight offloading (`cpu_offload_gb` > 0) only through UVA: UVA must be
+  available and `VLLM_WEIGHT_OFFLOADING_DISABLE_UVA` unset. Without UVA, the
+  offloaded weights move to the GPU in the forward of the target's layers,
+  which the draft pass does not call.
+- In `solospec_config.json`: `mask_token_id` below the vocabulary size, and
+  `num_speculative_tokens` below `block_size` when it is set.
+
+SoloSpec does not support adaptive verification.
 
 With CUDA graphs, the decode mode must be `FULL`, and the attention backend
 must capture the draft block in a FULL graph.
@@ -142,8 +149,10 @@ other than its path live there:
 | `carry_top_k` | `8` | Width of the verifier distribution that seeds each carry row. `0` drafts from mask tokens only. |
 | `carry_last_verify_row` | `true` | Whether the carry also seeds the draft row that the last verify row predicts. Some training recipes leave that row a mask token; their adapters set `false`. |
 | `skip_layers` | `[]` | Decoder blocks that the draft pass leaves out, for an adapter trained without them (`model.layers.<index>`). |
+| `block_size` | unset | Rows of the draft blocks that the adapter was trained on. When it is set, `num_speculative_tokens` must be below it. |
 
-Other keys are ignored with a warning.
+Other keys are ignored with a warning. A key that is close to one of the keys
+above gets a warning that it looks like a typo of that key.
 
 ```json
 {

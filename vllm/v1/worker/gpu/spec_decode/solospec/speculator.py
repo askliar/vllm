@@ -6,8 +6,8 @@ After each verification, the draft pass (`propose`) runs the target's own
 layers, with the adapter applied, once over a *draft block* for each request:
 the pending token and `num_speculative_tokens` draft rows, with non-causal
 attention. A draft row starts from the verifier's top-k distribution for its
-position (`carry.py`) or from the mask token. The sampler draws draft `r` from
-the output of row `r`.
+position (`spec_decode/carry.py`) or from the mask token. The sampler draws
+draft `r` from the output of row `r`.
 
 The draft pass leaves the committed state as it was. The rows write their KV
 into the lookahead slots, which the next verification overwrites, and
@@ -18,6 +18,7 @@ the target's graph and replays one FULL CUDA graph per batch size
 """
 
 from collections.abc import Callable
+from difflib import get_close_matches
 from functools import partial
 from typing import Any
 
@@ -43,9 +44,10 @@ from vllm.v1.worker.gpu.model_states.interface import (
     ModelState,
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
+from vllm.v1.worker.gpu.spec_decode.carry import TopKCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inputs
-from vllm.v1.worker.gpu.spec_decode.solospec.carry import SoloSpecCarry, blend_carry
 from vllm.v1.worker.gpu.spec_decode.solospec.config import (
+    SoloSpecSettings,
     SoloSpecSpeculatorConfig,
     unmet_requirements,
 )
@@ -97,17 +99,25 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             raise ValueError(
                 f"SoloSpec requires {'; '.join(unmet)}. Adapter: {self.adapter_dir}."
             )
-        if ignored := sorted(self.settings.model_extra or {}):
-            logger.warning(
-                "SoloSpec ignores %s in the adapter's settings: they configure "
-                "draft paths that SoloSpec does not have. MoE layers route each "
-                "draft row as the target routes a token.",
-                ignored,
-            )
+        for key in sorted(self.settings.model_extra or {}):
+            if close := get_close_matches(key, SoloSpecSettings.model_fields, n=1):
+                logger.warning(
+                    "SoloSpec ignores %r in the adapter's settings. It looks like "
+                    "a typo of %r.",
+                    key,
+                    close[0],
+                )
+            else:
+                logger.warning(
+                    "SoloSpec ignores %r in the adapter's settings: it configures "
+                    "a draft path that SoloSpec does not have. MoE layers route "
+                    "each draft row as the target routes a token.",
+                    key,
+                )
         super().__init__(vllm_config, device)
         self.mask_token_id = self.settings.mask_token_id
         self.draft: SoloSpecDraft | None = None
-        self.carry: SoloSpecCarry | None = None
+        self.carry: TopKCarry | None = None
 
         # Each request's block is the pending token plus one row per draft.
         self.num_query_per_req = 1 + self.num_speculative_steps
@@ -233,7 +243,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         # The target's model state (NemotronHModelState for Nemotron-H).
         state: Any = model_state
         if self.settings.carry_top_k > 0:
-            self.carry = state.solospec
+            self.carry = state.carry
         self.kv_group_ids = []
         for group_id, groups in enumerate(self.attn_groups):
             if any(isinstance(group.kv_cache_spec, MambaSpec) for group in groups):
