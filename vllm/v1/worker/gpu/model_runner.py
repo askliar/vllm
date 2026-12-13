@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
@@ -51,7 +52,11 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     single_pp_stage,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -214,6 +219,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        self.split_prefill = bool(os.getenv("VLLM_BOLT_QDQ_SCALES"))
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
         self.lora_config = vllm_config.lora_config
@@ -1435,6 +1441,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_tokens_per_req, draft_tokens, self.decode_query_len
         )
 
+        if self.split_prefill:
+            # A one-token prompt or chunk tail must follow actual decodes.
+            states = self.req_states
+
+            def is_prefill(req_id):
+                i = states.req_id_to_index[req_id]
+                return states.num_computed_prefill_tokens[i] < states.prefill_len.np[i]
+
+            req_ids.sort(key=is_prefill)
+
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
         num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
 
@@ -1464,7 +1480,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
-        if has_prefill and self.pcp_manager is None:
+        if has_prefill and self.pcp_manager is None and not self.split_prefill:
             # One new prompt token over existing context (possibly padded with
             # placeholder drafts) runs as a decode. PCP partitions prefill rows.
             num_new_tokens = num_scheduled_tokens
@@ -2222,6 +2238,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
             ):
+                if self.split_prefill and not dummy_run:
+                    # Without speculation each decode request has one token.
+                    ctx = get_forward_context()
+                    ctx.additional_kwargs["decode_rows"] = (
+                        int((~input_batch.is_prefilling_np).sum())
+                        if input_batch.has_prefill
+                        else input_batch.num_tokens_after_padding
+                    )
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )

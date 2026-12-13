@@ -18,6 +18,7 @@
 # limitations under the License.
 """Inference-only NemotronH model."""
 
+import os
 from collections.abc import Iterable, Mapping
 from itertools import islice
 
@@ -254,6 +255,10 @@ class NemotronHMoE(nn.Module):
             routed_scale_mode=RoutedScaleMode.OUTPUT,
             router_logits_dtype=self.gate.out_dtype,
         )
+        if path := os.getenv("VLLM_BOLT_QDQ_SCALES"):
+            from .bolt_qdq import enable_qdq
+
+            enable_qdq(self, prefix, path)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
