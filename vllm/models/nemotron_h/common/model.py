@@ -30,6 +30,7 @@ from vllm.config import (
     CacheConfig,
     ModelConfig,
     VllmConfig,
+    get_current_vllm_config,
 )
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
@@ -54,7 +55,10 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+    MambaMixer2,
+    mamba2_in_proj_stacked_mapping,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -89,6 +93,23 @@ from vllm.model_executor.models.utils import (
     sequence_parallel_chunk,
 )
 from vllm.sequence import IntermediateTensors
+
+
+def _uses_tree_verification(vllm_config: VllmConfig | None = None) -> bool:
+    """Whether the speculator proposes draft trees (LiteTree, declared by
+    the draft checkpoint): the Mamba mixers and the attention backend are then
+    the subclasses that also verify the rows of a decode step as a draft
+    tree. Asked of `vllm_config`, or of the current config when none is
+    given."""
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config()
+    speculative_config = vllm_config.speculative_config
+    # The flag is a bool of the speculator's config class. `is True` keeps a
+    # config that is not a real one (the mock of a test) on the stock classes.
+    return (
+        speculative_config is not None
+        and speculative_config.speculator_config.proposes_draft_trees is True
+    )
 
 
 class NemotronHMLP(nn.Module):
@@ -389,7 +410,12 @@ class NemotronHMambaDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.mixer = MambaMixer2(
+        mixer_cls = MambaMixer2
+        if _uses_tree_verification():
+            from ..nvidia.tree_mamba import TreeMambaMixer2
+
+            mixer_cls = TreeMambaMixer2
+        self.mixer = mixer_cls(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
             conv_kernel_size=config.conv_kernel,
@@ -479,6 +505,11 @@ class NemotronHAttention(nn.Module):
         # Get per-layer sliding window from config (for heterogeneous models)
         sliding_window = getattr(config, "sliding_window", None)
 
+        attn_backend = None
+        if _uses_tree_verification():
+            from ..nvidia.tree_attention import TreeVerifyFlashInferBackend
+
+            attn_backend = TreeVerifyFlashInferBackend
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -488,6 +519,7 @@ class NemotronHAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
+            attn_backend=attn_backend,
         )
 
     def forward(
@@ -829,6 +861,12 @@ class NemotronHForCausalLM(
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.mamba2_state_copy_func()
 
+    @staticmethod
+    def _tree_verify_model_state_cls():
+        from .model_state import NemotronHModelState
+
+        return NemotronHModelState
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         config = vllm_config.model_config.hf_config
         self.vllm_config = vllm_config
@@ -839,11 +877,22 @@ class NemotronHForCausalLM(
         self.quant_config = vllm_config.quant_config
 
         super().__init__()
+        if _uses_tree_verification(vllm_config):
+            # Only then does the model pick its model state: the CPU model
+            # runner refuses a model that has `get_model_state_cls`.
+            self.get_model_state_cls = self._tree_verify_model_state_cls
         self.config = config
         self.scheduler_config = scheduler_config
         self.model = NemotronHModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        # Load per-slice in_proj tensors when TP divides n_groups.
+        if config.n_groups % get_tensor_model_parallel_world_size() == 0:
+            stacked = mamba2_in_proj_stacked_mapping(self.model, self.quant_config)
+            assert self.hf_to_vllm_mapper is not None
+            self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
+                orig_to_new_stacked=stacked
+            )
 
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(

@@ -1,0 +1,3 @@
+[submodule "gb10/flashinfer"]
+	path = gb10/flashinfer
+	url = https://github.com/flashinfer-ai/flashinfer.git
