@@ -75,6 +75,7 @@ def b12x_stub(monkeypatch):
         prq, "get_b12x_blockscaled", lambda: SimpleNamespace(is_supported=lambda: True)
     )
     config = SimpleNamespace(
+        model_config=SimpleNamespace(allow_dynamic_activation_quantization=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         compilation_config=SimpleNamespace(
             static_forward_context={},
@@ -190,6 +191,7 @@ def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
 
 def test_prq_row_threshold():
     config = SimpleNamespace(
+        model_config=SimpleNamespace(allow_dynamic_activation_quantization=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=2, max_num_new_slots_for_drafting=1
@@ -197,6 +199,7 @@ def test_prq_row_threshold():
     )
     rt = object.__new__(prq.PrqLinearRuntime)
     rt.k, rt.outputs, rt.capacity = 4, 2, 256
+    rt.allow_a4 = True
     rt.decode_capacity = prq._decode_capacity(config)
     seen = []
     rt._run = lambda x, bias, decode, out: seen.append((x.shape[0], decode))
@@ -476,8 +479,8 @@ _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
 @_GPU_SKIP
 @torch.inference_mode()
 @pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
-@pytest.mark.parametrize("rows,decode", [(1, True), (300, False)])
-def test_prq_dense_gpu_parity(algo, group, rows, decode):
+@pytest.mark.parametrize("allow_a4", [False, True])
+def test_prq_dense_gpu_parity(algo, group, allow_a4):
     """Dense PRQ matches the dequantized reference on A16 and A4."""
     torch.manual_seed(0)
     codec = prq.PRQ_CODECS[algo]
@@ -488,15 +491,14 @@ def test_prq_dense_gpu_parity(algo, group, rows, decode):
         codec=codec,
         capacity=256,
         graph_sizes=(),
-        decode_capacity=32,
+        allow_a4=allow_a4,
+        decode_capacity=32 if allow_a4 else 256,
         codebook=codec.default_codebook,
     )
-    x = (torch.randn(rows, 512, device="cuda") * 0.125).bfloat16()
-    quant = (
-        (lambda t: t.float()) if decode else (lambda t: _nvfp4_quant(t, divide=False))
-    )
+    x = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
+    activation = _nvfp4_quant(x, divide=False) if allow_a4 else x.float()
     _assert_rel_close(
-        runtime(x).float(), quant(x) @ _dequant(seeds, scales, codec, group).T
+        runtime(x).float(), activation @ _dequant(seeds, scales, codec, group).T
     )
 
 
@@ -511,7 +513,7 @@ def test_prq_dense_optional_scales_gpu_parity():
     w1 = _dequant(seeds, scales)
     x_a4 = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
     x_a16 = x_a4[:4]
-    kw = dict(capacity=512, graph_sizes=(), decode_capacity=32)
+    kw = dict(capacity=512, graph_sizes=(), allow_a4=True, decode_capacity=32)
 
     def rel(a, b):
         return ((a - b).norm() / b.norm()).item()
@@ -555,12 +557,12 @@ def test_prq_dense_optional_scales_gpu_parity():
 @_GPU_SKIP
 @torch.inference_mode()
 @pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
-@pytest.mark.parametrize("tokens,decode", [(1, True), (8, False), (129, False)])
-def test_prq_moe_gpu_parity(algo, group, tokens, decode):
+@pytest.mark.parametrize("tokens,allow_a4", [(129, False), (8, True), (129, True)])
+def test_prq_moe_gpu_parity(algo, group, tokens, allow_a4):
     """Routed PRQ matches the dequantized reference on A16 and A4."""
     codec = prq.PRQ_CODECS[algo]
     recipe = prq.prq_recipe(_recipe(group, algo), EXPERTS)
-    if recipe.staged_prefill_required and tokens > 128 and not decode:
+    if recipe.staged_prefill_required and tokens > 128 and allow_a4:
         experts, hidden, inter, top_k = 240, 1024, 1536, 9
     else:
         experts, hidden, inter, top_k = 4, 512, 256, 2
@@ -568,16 +570,21 @@ def test_prq_moe_gpu_parity(algo, group, tokens, decode):
     w13 = _planes((experts,), inter, hidden, "cuda", codec, group)
     w2 = _planes((experts,), hidden, inter, "cuda", codec, group)
     runtime = prq.PrqMoERuntime(
-        *w13, *w2, recipe=recipe, graph_sizes=(), decode_capacity=1
+        *w13,
+        *w2,
+        recipe=recipe,
+        graph_sizes=(),
+        allow_a4=allow_a4,
+        decode_capacity=1 if allow_a4 else 128,
     )
     try:
-        if recipe.staged_prefill_required and tokens > 128 and not decode:
+        if recipe.staged_prefill_required and tokens > 128 and allow_a4:
             assert runtime._staged_geometry(top_k)
         x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
         ids, probs = _routes(tokens, experts, top_k, "cuda")
         out = runtime(x, probs, ids).float()
         up, down = _dequant(*w13, codec, group), _dequant(*w2, codec, group)
-        _assert_rel_close(out, _moe_ref(x, probs, ids, up, down, not decode))
+        _assert_rel_close(out, _moe_ref(x, probs, ids, up, down, allow_a4))
     finally:
         runtime.close()
 
@@ -591,25 +598,27 @@ def test_prq_moe_optional_scales_gpu_parity():
     w13 = _planes((experts,), inter, hidden, "cuda")
     w2 = _planes((experts,), hidden, inter, "cuda")
     up, down = _dequant(*w13), _dequant(*w2)
-    plain = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=1)
+    kw = dict(graph_sizes=(), allow_a4=True, decode_capacity=1)
+    plain = prq.PrqMoERuntime(*w13, *w2, **kw)
     static_rt = prq.PrqMoERuntime(
         *w13,
         *w2,
-        graph_sizes=(),
-        decode_capacity=1,
+        **kw,
         input_scales=(torch.tensor([8.0]), torch.tensor([4.0])),
     )
     s13, s2 = torch.tensor([2.0, 4.0, 2.0, 4.0]), torch.tensor([4.0, 2.0, 2.0, 4.0])
     ws2_rt = prq.PrqMoERuntime(
-        *w13, *w2, graph_sizes=(), decode_capacity=1, weight_scales_2=(s13, s2)
+        *w13,
+        *w2,
+        **kw,
+        weight_scales_2=(s13, s2),
     )
     folded_rt = prq.PrqMoERuntime(
         w13[0],
         _fold(w13[1], s13),
         w2[0],
         _fold(w2[1], s2),
-        graph_sizes=(),
-        decode_capacity=1,
+        **kw,
     )
     try:
         for tokens, decode in ((1, True), (8, False), (129, False)):
@@ -645,7 +654,9 @@ def test_prq_plan_caches_gpu():
     up, down = _dequant(*w13), _dequant(*w2)
 
     init_workspace_manager(torch.device("cuda"))
-    runtime = prq.PrqMoERuntime(*w13, *w2, graph_sizes=(), decode_capacity=64)
+    runtime = prq.PrqMoERuntime(
+        *w13, *w2, graph_sizes=(), allow_a4=True, decode_capacity=64
+    )
     try:
         for tokens in (9, 10, 12, 9, 20, 40, 64, 3):
             x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()

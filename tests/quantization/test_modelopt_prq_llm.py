@@ -83,7 +83,10 @@ def _prq_checkpoint(path: Path) -> None:
 
 
 @pytest.mark.skipif(not _b12x_gpu(), reason="requires PRQ support on SM12x")
-def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner, monkeypatch):
+@pytest.mark.parametrize("allow_a4", [False, True])
+def test_llm_compiled_cuda_graphs_match_eager(
+    tmp_path, vllm_runner, monkeypatch, allow_a4
+):
     """Compare eager and graph execution with shared expert overlap enabled."""
     monkeypatch.setenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")  # apply_model callback
@@ -96,7 +99,9 @@ def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner, monkeypatch
 
     def check_shared_workspace(model):
         shared = model.model.layers[2].mixer.shared_experts
-        scratch = shared.up_proj.quant_method.runtime.shared_workspace
+        runtime = shared.up_proj.quant_method.runtime
+        assert (False in runtime.plans) == allow_a4
+        scratch = runtime.shared_workspace
         assert scratch is not None
         assert scratch is shared.down_proj.quant_method.runtime.shared_workspace
 
@@ -105,6 +110,7 @@ def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner, monkeypatch
         with vllm_runner(
             str(model),
             enforce_eager=eager,
+            allow_dynamic_activation_quantization=allow_a4,
             compilation_config=None
             if eager
             else {"cudagraph_mode": "FULL_AND_PIECEWISE"},

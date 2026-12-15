@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ModelOpt PRQ1/PRQ2/PRQ3 random-seed weights through FlashInfer B12X.
 
-Calls up to the maximum decode batch size use BF16 activations (A16).
-Larger calls use NVFP4 activations (A4) on the same uint8 seed planes.
+PRQ uses BF16 activations (A16) by default. With explicit permission, calls
+above the maximum decode batch size use NVFP4 activations (A4).
 Optional checkpoint scalars: `prefill_global`
 (W2-s A4 scales), `input_scale` (static A4 quantizer multiplier 1/input_scale),
 and `weight_scale_2` (per-tensor multiplier applied by B12X).
@@ -230,6 +230,8 @@ def prq_moe_layout(activation: MoEActivation) -> PrqMoELayout:
 def _decode_capacity(config) -> int:
     from vllm.v1.attention.backend import max_decode_query_len
 
+    if not config.model_config.allow_dynamic_activation_quantization:
+        return _token_capacity(config)
     return config.scheduler_config.max_num_seqs * max_decode_query_len(config)
 
 
@@ -498,6 +500,7 @@ class PrqLinearRuntime:
         capacity: int,
         graph_sizes: tuple[int, ...],
         decode_capacity: int,
+        allow_a4: bool = False,
         shared_expert: bool = False,
         codebook: str | None = None,
         prefill_global: torch.Tensor | None = None,
@@ -560,13 +563,15 @@ class PrqLinearRuntime:
                 exact_m=exact_m,
             )
 
+        self.allow_a4 = allow_a4
         self.decode_capacity = decode_capacity
         exact = set(graph_sizes) | {1}
         self.plans = {
             True: plan("a16", decode_capacity + 1, tuple(sorted(exact))),
-            False: plan("a4", capacity, ()),
         }
-        self.capacity = capacity
+        if allow_a4:
+            self.plans[False] = plan("a4", capacity, ())
+        self.capacity = capacity if allow_a4 else decode_capacity
         dev_ctx = (
             torch.accelerator.device_index(self.device.index)
             if self.device.type == "cuda"
@@ -619,7 +624,10 @@ class PrqLinearRuntime:
         else:
             for piece in _pieces(rows, self.capacity):
                 self._run(
-                    _aligned_contiguous(source[piece]), bias, False, target[piece]
+                    _aligned_contiguous(source[piece]),
+                    bias,
+                    not self.allow_a4,
+                    target[piece],
                 )
         return out
 
@@ -745,6 +753,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             shared_expert=shared_expert,
             graph_sizes=self.graph_sizes,
             decode_capacity=self.decode_capacity,
+            allow_a4=config.model_config.allow_dynamic_activation_quantization,
             codebook=self.recipe.codebook,
             prefill_global=_load_scalar(
                 layer.prefill_global, f"{self.prefix}.prefill_global"
@@ -822,6 +831,7 @@ class PrqMoERuntime:
         layout: PrqMoELayout = PRQ_MOE_LAYOUTS[MoEActivation.RELU2_NO_MUL],
         graph_sizes: tuple[int, ...],
         decode_capacity: int,
+        allow_a4: bool = False,
         prefill_globals: tuple[torch.Tensor, torch.Tensor] | None = None,
         input_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
         weight_scales_2: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -836,6 +846,7 @@ class PrqMoERuntime:
         self.hidden = recipe.codec.in_features(w13_seeds.shape[2])
         self.w2s = prefill_globals is not None
         self.graph_sizes = frozenset(graph_sizes)
+        self.allow_a4 = allow_a4
         self.decode_capacity = decode_capacity
         self._pinned_executions: OrderedDict = OrderedDict()
         self._executions: OrderedDict = OrderedDict()
@@ -893,8 +904,9 @@ class PrqMoERuntime:
             )
             return moe.prepare_weights(plan=plan, weights=weights)
 
-        self.experts = prepare(0)
+        # G256 needs row-packed weights even when all calls use A16.
         self.decode_experts = prepare(decode_capacity)
+        self.experts = prepare(0) if allow_a4 else self.decode_experts
         for name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
             if (
                 getattr(self.decode_experts._impl, name).data_ptr()
@@ -1165,12 +1177,16 @@ class PrqMoERuntime:
         topk_weights = topk_weights.contiguous()
         if rows <= self.decode_capacity:
             return self._run(x, topk_weights, topk_ids, True)
-        limit = self._prefill_chunk_limit(topk_ids.shape[1])
+        limit = (
+            self._prefill_chunk_limit(topk_ids.shape[1])
+            if self.allow_a4
+            else self.decode_capacity
+        )
         if rows <= limit:
             return self._run(x, topk_weights, topk_ids, False)
         return torch.cat(
             [
-                self._run(x[r], topk_weights[r], topk_ids[r], False)
+                self._run(x[r], topk_weights[r], topk_ids[r], not self.allow_a4)
                 for r in _pieces(rows, limit)
             ]
         )
@@ -1410,6 +1426,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         if getattr(self, "runtime", None) is not None:
             raise RuntimeError("Weight reloading is not supported for PRQ layers")
         self._check_coverage(layer)
+        config = get_current_vllm_config()
         self.runtime = PrqMoERuntime(
             layer.w13_weight.data,
             layer.w13_weight_scale.data,
@@ -1419,15 +1436,16 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             layout=self.layout,
             graph_sizes=self.graph_sizes,
             decode_capacity=self.decode_capacity,
+            allow_a4=config.model_config.allow_dynamic_activation_quantization,
             prefill_globals=self._pop_optional_pair(layer, "prefill_global"),
             input_scales=self._pop_optional_pair(layer, "input_scale"),
             weight_scales_2=self._pop_optional_pair(layer, "weight_scale_2"),
         )
-        config = get_current_vllm_config()
-        self.runtime.prefill_rows = _prefill_rows(config)
-        self.runtime.check_long_prefill(
-            self.moe.experts_per_token, self.runtime.prefill_rows
-        )
+        if self.runtime.allow_a4:
+            self.runtime.prefill_rows = _prefill_rows(config)
+            self.runtime.check_long_prefill(
+                self.moe.experts_per_token, self.runtime.prefill_rows
+            )
         prepared = self.runtime.experts._impl.representation_for("nvfp4")
         # The prepared representation owns (or aliases) the storage; replace the
         # loader parameters with it.
