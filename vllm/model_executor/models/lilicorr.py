@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorCon
 
 from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 from .qwen3_dflash2 import DFlash2Qwen3DecoderLayer
-from .utils import AutoWeightsLoader, maybe_prefix
+from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 
 
 class LiLiCorrLatticeAttention(nn.Module):
@@ -460,6 +460,29 @@ class LiLiCorr(DFlashQwen3Model):
         super().__init__(
             vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
         )
+        if draft_config.get("litetree_enabled") and getattr(
+            self.quant_config, "has_prq", False
+        ):
+            if draft_config.get("litetree_scorer", "network") != "network":
+                raise ValueError("Packed LiteTree requires a trained tree head")
+            from vllm.model_executor.layers.quantization.modelopt_prq import (
+                ModelOptPrqLinearMethod,
+            )
+
+            # Keep the checkpoint's separate shard names and per-projection scales.
+            self.hf_to_vllm_mapper = WeightsMapper(
+                orig_to_new_substr={
+                    f".{name}.": f".qkv_proj.{name}."
+                    for name in ("q_proj", "k_proj", "v_proj")
+                }
+            )
+            for layer in self.modules():
+                method = getattr(layer, "quant_method", None)
+                if isinstance(method, ModelOptPrqLinearMethod):
+                    method.prefill_a16 = True
+            # The trained network scores every proposal without the correlator.
+            self.lilicorr = None
+            return
         with set_model_tag("lilicorr_head"):
             self.lilicorr = LiLiCorrHead(
                 model_hidden_size=config.hidden_size,
@@ -506,17 +529,21 @@ class LiLiCorrForCausalLM(DFlashQwen3ForCausalLM):
                 # The backbone stacks up_proj into gate_up_proj. Load the
                 # nongated correlator separately to avoid that transformation.
                 if name.startswith("lilicorr."):
-                    head_weights.append((name.removeprefix("lilicorr."), value))
+                    if self.model.lilicorr is not None:
+                        head_weights.append((name.removeprefix("lilicorr."), value))
                 else:
                     yield name, value
 
         super().load_weights(normalized_weights())
-        AutoWeightsLoader(self.model.lilicorr).load_weights(head_weights)
+        if self.model.lilicorr is not None:
+            AutoWeightsLoader(self.model.lilicorr).load_weights(head_weights)
 
     def process_weights_after_loading(self) -> None:
         # Here rather than in load_weights: a dummy start never calls
         # load_weights, and an update reruns only this hook.
         super().process_weights_after_loading()
         head = self.model.lilicorr
+        if head is None:
+            return
         parameter = head.slot_embedding
         head.materialize_inference_buffers(parameter.device, parameter.dtype)

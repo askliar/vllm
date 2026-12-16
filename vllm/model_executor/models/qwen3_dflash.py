@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -267,6 +268,67 @@ direct_register_custom_op(
 )
 
 
+class _PackedQKV(nn.Module):
+    """Keep each projection's recipe and global scale. LiteTree runs at TP=1."""
+
+    bias = None
+    quant_method = None  # Never feed these packed weights to F.linear.
+
+    def __init__(self, hidden_size, q_size, kv_size, quant_config, prefix):
+        super().__init__()
+        for name, width in (
+            ("q_proj", q_size),
+            ("k_proj", kv_size),
+            ("v_proj", kv_size),
+        ):
+            self.add_module(
+                name,
+                ReplicatedLinear(
+                    hidden_size,
+                    width,
+                    bias=False,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.{name}",
+                    return_bias=False,
+                ),
+            )
+
+    def kv(self, x):
+        return torch.cat((self.k_proj(x), self.v_proj(x)), dim=-1)
+
+    def forward(self, x):
+        return torch.cat((self.q_proj(x), self.k_proj(x), self.v_proj(x)), dim=-1), None
+
+
+class _PackedMLP(nn.Module):
+    """Gate and up have separate PRQ global scales, even for equal group sizes."""
+
+    def __init__(self, config, quant_config, prefix):
+        super().__init__()
+        hidden, intermediate = config.hidden_size, config.intermediate_size
+        for name, k, n in (
+            ("gate_proj", hidden, intermediate),
+            ("up_proj", hidden, intermediate),
+            ("down_proj", intermediate, hidden),
+        ):
+            self.add_module(
+                name,
+                ReplicatedLinear(
+                    k,
+                    n,
+                    bias=False,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.{name}",
+                    return_bias=False,
+                ),
+            )
+        self.act_fn = SiluAndMul()
+
+    def forward(self, x):
+        gate_up = torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)
+        return self.down_proj(self.act_fn(gate_up))
+
+
 class DFlashQwen3Attention(nn.Module):
     """Attention for DFlash speculative decoding.
 
@@ -294,6 +356,7 @@ class DFlashQwen3Attention(nn.Module):
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
         query_pre_quantized: bool = False,
+        split_prq: bool = False,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
@@ -314,15 +377,24 @@ class DFlashQwen3Attention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.v_scale = v_scale
 
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=attention_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        if split_prq:
+            if tp_size != 1 or attention_bias:
+                raise ValueError(
+                    "Packed LiteTree requires TP=1 and bias-free attention"
+                )
+            self.qkv_proj = _PackedQKV(
+                hidden_size, self.q_size, self.kv_size, quant_config, prefix
+            )
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=attention_bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
@@ -480,7 +552,11 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
 
+        split_prq = dflash_config.get("litetree_enabled", False) and getattr(
+            quant_config, "has_prq", False
+        )
         self.self_attn = DFlashQwen3Attention(
+            split_prq=split_prq,
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
             max_position=config.max_position_embeddings,
@@ -499,13 +575,18 @@ class DFlashQwen3DecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
         )
-        self.mlp = Qwen3MLP(
-            hidden_size=self.hidden_size,
-            intermediate_size=config.intermediate_size,
-            hidden_act=config.hidden_act,
-            quant_config=quant_config,
-            prefix=f"{prefix}.mlp",
-        )
+        if split_prq:
+            if config.hidden_act != "silu":
+                raise ValueError("Packed LiteTree requires SiLU")
+            self.mlp = _PackedMLP(config, quant_config, f"{prefix}.mlp")
+        else:
+            self.mlp = Qwen3MLP(
+                hidden_size=self.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=config.hidden_act,
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+            )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -854,6 +935,10 @@ class DFlashQwen3Model(nn.Module):
             for proj, q_size in zip(
                 self._context_qkv_projs, self._context_q_sizes, strict=True
             ):
+                if isinstance(proj, _PackedQKV):
+                    kv = proj.kv(normed_context_states)
+                    layer_kv.append(kv.view(num_ctx, 2, num_kv_heads, head_dim))
+                    continue
                 qkv, _ = proj(normed_context_states)
                 layer_kv.append(
                     qkv[:, q_size:].view(num_ctx, 2, num_kv_heads, head_dim)
