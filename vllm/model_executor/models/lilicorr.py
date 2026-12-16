@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.lilicorr.config import LiLiCorrSpeculatorCon
 
 from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 from .qwen3_dflash2 import DFlash2Qwen3DecoderLayer
-from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from .utils import AutoWeightsLoader, maybe_prefix
 
 
 class LiLiCorrLatticeAttention(nn.Module):
@@ -469,13 +469,6 @@ class LiLiCorr(DFlashQwen3Model):
                 ModelOptPrqLinearMethod,
             )
 
-            # Keep the checkpoint's separate shard names and per-projection scales.
-            self.hf_to_vllm_mapper = WeightsMapper(
-                orig_to_new_substr={
-                    f".{name}.": f".qkv_proj.{name}."
-                    for name in ("q_proj", "k_proj", "v_proj")
-                }
-            )
             for layer in self.modules():
                 method = getattr(layer, "quant_method", None)
                 if isinstance(method, ModelOptPrqLinearMethod):
