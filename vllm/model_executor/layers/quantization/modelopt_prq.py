@@ -1546,9 +1546,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
     def _bind_native_shared_up_packet(self, layer, up_proj):
         suffix = ".mixer.shared_experts.down_proj"
-        endpoints_only = self.prefix.endswith(".layers.21" + suffix)
         if (
-            not (endpoints_only or self.prefix.endswith(".layers.70" + suffix))
+            not self.prefix.endswith((".layers.21" + suffix, ".layers.70" + suffix))
             or getattr(layer, "prefix", None) != self.prefix
             or getattr(up_proj, "prefix", None) != self.prefix.removesuffix("down_proj") + "up_proj"
             or self.codec != PRQ3 or self.group_size != 128
@@ -1567,8 +1566,6 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             or method._native_shared_relu2_kernel_hook("bind_calibrated_shared_packet") is None
         ):
             return False
-        if endpoints_only:
-            self._native_shared_up_packet_middles = ()
         self._native_shared_up_proj = weakref.ref(up_proj)
         return True
 
@@ -1615,7 +1612,14 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         # Warm the actual ordinary Up so it owns the same resident A4 arena as
         # stock. The original Down already warmed before selecting this pair.
         owner.run(source, api)
-        packet = factory(owner.plan, plan, rows)
+        native_l70 = self.prefix.endswith(".layers.70.mixer.shared_experts.down_proj")
+        l21_endpoint = self.prefix.endswith(".layers.21.mixer.shared_experts.down_proj")
+        if rows == 1024 and (native_l70 or l21_endpoint):
+            packet = factory(owner.plan, plan, rows, _packet_ab4=True)
+        elif rows == 8192 and native_l70:
+            packet = factory(owner.plan, plan, rows, _native_fp4_up_packet_n256=True)
+        else:
+            packet = factory(owner.plan, plan, rows)
         if packet is not None:
             if packets is None:
                 packets = self._native_shared_up_packets = {}
