@@ -3,6 +3,7 @@
 
 import os
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -70,9 +71,11 @@ def restore_backend_state():
 
     old_backend = mod._mamba_ssu_backend
     old_replayssm_kernel = mod._flashinfer_replayssm_kernel
+    old_main_controls = mod._flashinfer_replayssm_main_controls_supported
     yield
     mod._mamba_ssu_backend = old_backend
     mod._flashinfer_replayssm_kernel = old_replayssm_kernel
+    mod._flashinfer_replayssm_main_controls_supported = old_main_controls
 
 
 def _kv_cache_config_with_ssu(
@@ -779,6 +782,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer.prefix = "mixer"
     mixer.in_proj_groups = [mod.MAMBA2_IN_PROJ_SLICES]
     mixer.tped_intermediate_size = 0
+    mixer.in_proj_groups = (("z", "x", "B", "C", "dt"),)
     mixer.tped_conv_size = 1
     mixer.tped_dt_size = 2
     mixer.num_heads = 2
@@ -800,6 +804,7 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer.A = torch.empty(2)
     mixer.dt_bias = torch.empty(2)
     mixer.D = torch.empty(2)
+    mixer._gb10_replayssm_profile_allowed = False
     mixer._replayssm_rand_seed = None
     mixer._replayssm_rand_seeds = None
     mixer.kv_cache = (
@@ -1165,3 +1170,192 @@ def test_mamba2_8bit_state_copies_scale_page(ssm_dtype, use_replayssm_trackers):
     assert spec.dtypes[1].itemsize == 1
     assert spec.shapes[2] == (16, 64) and spec.dtypes[2] == torch.float32
     assert funcs[2] is get_temporal_copy_spec
+
+
+@requires_gpu
+@pytest.mark.skipif(not HAS_FLASHINFER, reason="flashinfer not installed")
+@pytest.mark.parametrize(
+    "batch,tokens,projection_width,override",
+    [
+        (1, 1, 18560, "none"),
+        (1, 4, 18560, "none"),
+        (1, 8, 18560, "none"),
+        (3, 5, 18560, "none"),
+        (2, 4, 10368, "none"),
+        (2, 8, 10368, "none"),
+        (1, 4, 18560, "env"),
+        (1, 8, 18560, "off"),
+        (1, 8, 18560, "graph"),
+        (2, 4, 10368, "graph"),
+    ],
+)
+def test_replayssm_gb10_philox_profile_matches_explicit_launch(
+    monkeypatch, batch, tokens, projection_width, override
+):
+    """Check the real dispatch against explicit settings on flush and replay steps."""
+    from inspect import signature
+
+    from flashinfer.mamba.checkpointing_ssu import (
+        allocate_checkpointing_ssu_scratch,
+        checkpointing_ssu,
+    )
+
+    for name in (
+        "FLASHINFER_SSU_HEADS_PER_CTA",
+        "FLASHINFER_SSU_PRECOMPUTE_NUM_WARPS",
+        "FLASHINFER_SSU_MAIN_CTA_PER_SM",
+        "FLASHINFER_SSU_MAIN_PIPELINE_STAGES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if override == "env":
+        monkeypatch.setenv("FLASHINFER_SSU_MAIN_CTA_PER_SM", "3")
+    set_random_seed(33)
+    initialize_mamba_ssu_backend(
+        MambaConfig(backend=MambaBackendEnum.FLASHINFER),
+        _kv_cache_config_with_ssu(),
+        use_replayssm=True,
+    )
+    heads, dim, dstate, groups = 128, 64, 128, 8
+    ring = 16 + tokens
+    projected = (
+        torch.randn(
+            batch, tokens, projection_width, dtype=torch.bfloat16, device="cuda"
+        )
+        * 0.1
+    )
+    offset = projection_width - 10368
+    x = projected[..., offset : offset + 8192].view(batch, tokens, heads, dim)
+    B = projected[..., offset + 8192 : offset + 9216].view(
+        batch, tokens, groups, dstate
+    )
+    C = projected[..., offset + 9216 : offset + 10240].view(
+        batch, tokens, groups, dstate
+    )
+    dt = projected[..., -128:].unsqueeze(-1).expand(batch, tokens, heads, dim)
+    A = (-torch.rand(heads, device="cuda")).view(heads, 1, 1).expand(heads, dim, dstate)
+    D = torch.randn(heads, 1, device="cuda", dtype=torch.bfloat16).expand(heads, dim)
+    bias = (D[:, :1] * 0.1).expand(heads, dim)
+    base = [
+        torch.randn(batch + 1, heads, dim, dstate, device="cuda", dtype=torch.float16)
+        * 0.1,
+        torch.randn(batch + 1, heads, ring, dim, device="cuda", dtype=torch.bfloat16)
+        * 0.1,
+        torch.randn(
+            batch + 1, groups, ring, dstate, device="cuda", dtype=torch.bfloat16
+        )
+        * 0.1,
+        torch.full((batch + 1, heads, ring), 0.1, device="cuda"),
+    ]
+    start = torch.full((batch + 1,), 5, device="cuda", dtype=torch.int32)
+    indices = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
+    seed = torch.tensor([42], device="cuda", dtype=torch.int64)
+    expected_tactic = {"algorithm": "auto"}
+    if current_platform.is_device_capability(121) and override not in ("env", "off"):
+        if batch == 3:
+            expected_tactic = {"algorithm": "monolith", "d_split": 2}
+        elif tokens >= 7:
+            expected_tactic = {"algorithm": "monolith", "d_split": 1}
+        elif all(
+            name in signature(checkpointing_ssu).parameters
+            for name in ("main_pipeline_stages", "main_ctas_per_sm")
+        ):
+            expected_tactic = dict(
+                algorithm="two-kernel",
+                d_split=2,
+                main_pipeline_stages=2,
+                main_ctas_per_sm=5,
+                precompute_heads_per_cta=1,
+            )
+    for history in (0, 16):
+        accepted = torch.full_like(start, history)
+        actual = [t.clone() for t in base]
+        expected = [t.clone() for t in base]
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        out_ref = torch.empty_like(out)
+        scratch = allocate_checkpointing_ssu_scratch(
+            batch, heads, tokens, 16, torch.bfloat16, x.device
+        )
+        scratch_ref = [t.clone() for t in scratch]
+        common = dict(
+            D=D,
+            dt_bias=bias,
+            dt_softplus=True,
+            state_batch_indices=indices,
+            rand_seed=seed,
+            enable_pdl=False,
+        )
+
+        run_actual = partial(
+            selective_state_update_replayssm_flashinfer,
+            actual[0],
+            x,
+            dt,
+            A,
+            B,
+            C,
+            out,
+            *actual[1:],
+            start,
+            accepted,
+            scratch=scratch,
+            enable_stochastic_rounding=True,
+            stochastic_rounding_philox_rounds=5,
+            use_gb10_profile=(
+                current_platform.is_device_capability(121) and override != "off"
+            ),
+            **common,
+        )
+
+        if override == "graph":
+            run_actual()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_actual()
+            for tensor, initial in zip(actual, base):
+                tensor.copy_(initial)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profile:
+            if override == "graph":
+                graph.replay()
+            else:
+                run_actual()
+        kernel_names = [event.name for event in profile.events()]
+        if expected_tactic["algorithm"] == "two-kernel":
+            assert any("checkpointing_ssu_precompute_kernel" in n for n in kernel_names)
+            assert any("checkpointing_ssu_main_kernel" in n for n in kernel_names)
+        elif expected_tactic["algorithm"] == "monolith":
+            assert any("checkpointing_ssu_kernel<" in n for n in kernel_names)
+            assert not any(
+                "checkpointing_ssu_precompute_kernel" in n for n in kernel_names
+            )
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as reference_profile:
+            checkpointing_ssu(
+                *expected,
+                start,
+                accepted,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                out_ref,
+                philox_rounds=5,
+                pad_slot_id=NULL_BLOCK_ID,
+                cb_scaled=scratch_ref[0],
+                cumAdt_vec=scratch_ref[1],
+                cb_old=scratch_ref[2],
+                **expected_tactic,
+                **common,
+            )
+        assert {n for n in kernel_names if "checkpointing_ssu_" in n} == {
+            event.name
+            for event in reference_profile.events()
+            if "checkpointing_ssu_" in event.name
+        }
+        torch.testing.assert_close(out, out_ref, rtol=0, atol=0)
+        for left, right in zip(actual, expected):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+        assert torch.isfinite(out).all() and torch.isfinite(actual[0]).all()

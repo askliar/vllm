@@ -18,6 +18,7 @@
 # limitations under the License.
 """Inference-only NemotronH model."""
 
+import os
 from collections.abc import Iterable, Mapping
 from itertools import islice
 
@@ -94,6 +95,9 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from .calibrated_norm_packet import calibrated_norm_packet, register_calibrated_norm_moe
+from .latent_output_join import Q8LatentOutputLinear
+
 
 def _uses_tree_verification(vllm_config: VllmConfig | None = None) -> bool:
     """Whether the speculator proposes draft trees (LiteTree, declared by
@@ -128,6 +132,7 @@ class NemotronHMLP(nn.Module):
         output_size: int | None = None,
     ) -> None:
         super().__init__()
+        relu2_prefill = getattr(config, "_prq_relu2_down_prefill", True) is True
 
         self.up_proj = ColumnParallelLinear(
             input_size=hidden_size,
@@ -147,9 +152,48 @@ class NemotronHMLP(nn.Module):
             prefix=f"{prefix}.down_proj",
         )
         self.act_fn = get_act_fn(hidden_act)
+        # A calibrated PRQ2/G16 K5376/N4096 Down (selected by its quant method
+        # at load) may apply ReLU2 to the raw Up output in prefill.
+        self.down_proj._prq_relu2_down_prefill = relu2_prefill
+        bind_activation = getattr(
+            getattr(self.down_proj, "quant_method", None),
+            "bind_shared_relu2_activation",
+            None,
+        )
+        if callable(bind_activation):
+            bind_activation(self.down_proj, self.act_fn)
+        bind_packet = getattr(
+            getattr(self.down_proj, "quant_method", None), "bind_calibrated_shared_packet", None
+        )
+        if bind_packet is not None:
+            bind_packet(self.down_proj, self.up_proj)
 
     def forward(self, x: torch.Tensor):
+        if (
+            getattr(self.down_proj, "_prq_relu2_down_prefill", False)
+            and not torch.compiler.is_compiling()
+        ):
+            apply_packet = getattr(
+                self.down_proj.quant_method, "try_apply_calibrated_shared_packet", None
+            )
+            if apply_packet is not None:
+                result = apply_packet(self.down_proj, self.up_proj, x, self.act_fn)
+                if result is not None:
+                    return result
         x, _ = self.up_proj(x)
+        # A LoRA wrapper does not forward this private flag, so a wrapped Down
+        # keeps the ordinary path (and its LoRA delta).
+        if getattr(self.down_proj, "_prq_relu2_down_prefill", False):
+            method = self.down_proj.quant_method
+            selector = getattr(method, "select_relu2_input_transform", None)
+            transform = (
+                None if selector is None else selector(self.down_proj, x, self.act_fn)
+            )
+            if transform is not None:
+                # TP1 and no bias (checked at load): the Down is its quant method.
+                return method.apply_with_input_transform(
+                    self.down_proj, x, input_transform=transform
+                )
         x = maybe_fused_act_quant(self.act_fn, x, self.down_proj)
         x, _ = self.down_proj(x)
         return x
@@ -193,7 +237,9 @@ class NemotronHMoE(nn.Module):
         # Load balancing settings.
         self.enable_eplb = parallel_config.enable_eplb
 
-        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts  # noqa: E501
+        self.n_redundant_experts = (
+            parallel_config.eplb_config.num_redundant_experts
+        )  # noqa: E501
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
@@ -226,7 +272,7 @@ class NemotronHMoE(nn.Module):
                 disable_tp=self.is_sequence_parallel,
                 prefix=f"{prefix}.fc1_latent_proj",
             )
-            self.fc2_latent_proj = ReplicatedLinear(
+            self.fc2_latent_proj = Q8LatentOutputLinear(
                 input_size=self.moe_hidden_size,
                 output_size=config.hidden_size,
                 bias=config.mlp_bias,
@@ -275,7 +321,34 @@ class NemotronHMoE(nn.Module):
             router_logits_dtype=self.gate.out_dtype,
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.shared_experts is not None and (
+            config.num_experts_per_tok,
+            self.moe_hidden_size,
+            config.moe_shared_expert_intermediate_size,
+            config.n_shared_experts,
+        ) == (22, 1024, 5376, 1):
+            # GB10 top-22 PRQ2 decode (modelopt_prq_bolt): marks the layer only
+            # when its routed, shared and latent weights all qualify.
+            from vllm.model_executor.layers.quantization.modelopt_prq_bolt import (
+                mark_layer,
+            )
+
+            mark_layer(
+                self,
+                (
+                    config.n_routed_experts,
+                    self.moe_hidden_size,
+                    config.moe_intermediate_size,
+                    config.num_experts_per_tok,
+                ),
+            )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        norm_up_packet: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
@@ -285,9 +358,16 @@ class NemotronHMoE(nn.Module):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
 
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        if norm_up_packet is None:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
+        else:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                norm_up_packet=norm_up_packet,
+            )
 
         if self.is_sequence_parallel:
             final_hidden_states = tensor_model_parallel_all_gather(
@@ -380,6 +460,46 @@ class NemotronHMoEDecoderLayer(nn.Module):
         )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
+        self._mixed_bolt_decode = None
+        if os.getenv("VLLM_B12X_BOLT_MIXED_DECODE", "1") == "1":
+            self._register_mixed_decode(prefix)
+        self._b12x_calibrated_norm_layer_idx = layer_idx
+        self._b12x_calibrated_norm_module = None
+        self._b12x_calibrated_norm_spans = None
+
+    def _register_mixed_decode(self, prefix: str) -> None:
+        # The opaque mixed decode op finds this layer by name, as fused MoE does.
+        from vllm.config import get_current_vllm_config
+
+        from . import nemotron_bolt_decode  # noqa: F401  (registers the op)
+
+        compilation = get_current_vllm_config().compilation_config
+        context = compilation.static_forward_context
+        if prefix in context:
+            raise ValueError(f"Duplicate layer name: {prefix}")
+        context[prefix] = self
+        self.mixed_decode_name = prefix
+        # Like the PRQ ops it calls, the op runs outside piecewise CUDA graphs.
+        op = "vllm::nemotron_h_mixed_decode_moe"
+        if (
+            compilation.splitting_ops is not None
+            and op not in compilation.splitting_ops
+        ):
+            compilation.splitting_ops.append(op)
+
+    def process_weights_after_loading(self) -> None:
+        # The loader calls module hooks after their quantized children.
+        if self._b12x_calibrated_norm_layer_idx == 5:
+            register_calibrated_norm_moe(self)
+        if os.getenv("VLLM_B12X_BOLT_MIXED_DECODE", "1") != "1":
+            return
+        from vllm.config import get_current_vllm_config_or_none
+
+        from .nemotron_bolt_decode import create_mixed_decode_dispatch
+
+        self._mixed_bolt_decode = create_mixed_decode_dispatch(
+            self, get_current_vllm_config_or_none()
+        )
 
     def forward(
         self,
@@ -387,6 +507,30 @@ class NemotronHMoEDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         **kwargs,
     ):
+        if self._mixed_bolt_decode is not None and residual is not None:
+            # The add-RMSNorm stays in the compiled graph; the opaque op runs
+            # only the MoE block on its output.
+            hidden_states, residual = self.norm(hidden_states, residual)
+            out = torch.ops.vllm.nemotron_h_mixed_decode_moe(
+                hidden_states, self.mixed_decode_name
+            )
+            return out, residual
+
+        decode = getattr(self.mixer.experts._quant_method, "bolt_decode", None)
+        if decode is not None:
+            output = decode(self, hidden_states, residual)
+            if output is not None:
+                return output
+
+        if residual is not None and self._b12x_calibrated_norm_module is not None:
+            hidden_states, residual, packet, ready = calibrated_norm_packet(
+                hidden_states,
+                residual,
+                self.norm.weight,
+                self.mixer.experts.layer_name,
+                self._b12x_calibrated_norm_capacity,
+            )
+            return self.mixer(hidden_states, norm_up_packet=(packet, ready)), residual
         if residual is None:
             residual = hidden_states
             hidden_states = self.norm(hidden_states)
@@ -927,7 +1071,9 @@ class NemotronHForCausalLM(
             assert example_moe is not None
             self.num_logical_experts = example_moe.n_logical_experts
             self.num_physical_experts = example_moe.n_physical_experts
-            self.num_local_physical_experts = example_moe.n_local_physical_experts  # noqa: E501
+            self.num_local_physical_experts = (
+                example_moe.n_local_physical_experts
+            )  # noqa: E501
             self.num_routed_experts = example_moe.n_routed_experts
             self.num_shared_experts = example_moe.n_shared_experts
             self.num_redundant_experts = example_moe.n_redundant_experts

@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -16,6 +16,11 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ubatch_utils import UBatchSlices
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.utils.phase_split import (
+        HostTokenPartition,
+    )
 
 logger = init_logger(__name__)
 
@@ -161,6 +166,10 @@ class ForwardContext:
     # the producer does not set it.
     is_padding: torch.Tensor | None = None
 
+    # Unpadded decode/prefill row partition proven on the host; None when the
+    # producer does not set it.
+    host_token_partition: "HostTokenPartition | None" = None
+
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
 
@@ -241,6 +250,7 @@ def create_forward_context(
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    host_token_partition: "HostTokenPartition | None" = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -259,6 +269,7 @@ def create_forward_context(
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
+        host_token_partition=host_token_partition,
     )
 
 
@@ -289,6 +300,7 @@ def set_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    host_token_partition: "HostTokenPartition | None" = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -356,6 +368,7 @@ def set_forward_context(
         additional_kwargs,
         skip_compiled,
         is_padding=is_padding,
+        host_token_partition=host_token_partition,
     )
 
     try:

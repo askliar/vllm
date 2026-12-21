@@ -10,6 +10,7 @@ from typing import Self
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import QUANTIZED_MAMBA_SSM_DTYPES
@@ -21,7 +22,11 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 from vllm.model_executor.layers.linear import (
@@ -79,6 +84,7 @@ from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
     _resolve_layer_name,
+    aux_stream,
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionMetadata
@@ -126,6 +132,14 @@ class Mixer2RMSNormGated(CustomOp):
 
         self.variance_epsilon = eps
         self.use_rms_norm = use_rms_norm
+        self._use_grouped_gated_kernel = (
+            use_rms_norm
+            and self.tp_size == 1
+            and (self.n_groups, self.group_size) == (8, 1024)
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(121)
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         if self.use_rms_norm:
             # Register norm weight only if we're actually applying RMSNorm
             self.weight = nn.Parameter(torch.ones(self.per_rank_hidden_size))
@@ -198,7 +212,13 @@ class Mixer2RMSNormGated(CustomOp):
             # Keep gate in float32 for numerical stability during silu
             return x * nn.functional.silu(gate.to(torch.float32)).to(input_dtype)
 
-        if ((self.n_groups % self.tp_size) != 0) or self.n_groups != 1:
+        round_before_weight = (
+            self._use_grouped_gated_kernel
+            and x.ndim == 2
+            and 0 < x.shape[0] <= 128
+            and x.dtype == gate.dtype == self.weight.dtype == torch.bfloat16
+        )
+        if not round_before_weight and (self.n_groups != 1 or self.tp_size != 1):
             return self.forward_native(x, gate)
 
         return rms_norm_gated(
@@ -207,7 +227,9 @@ class Mixer2RMSNormGated(CustomOp):
             bias=None,
             z=gate,
             eps=self.variance_epsilon,
+            group_size=self.group_size if round_before_weight else None,
             norm_before_gate=False,
+            round_before_weight=round_before_weight,
         )
 
     def forward_xpu(
@@ -619,6 +641,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         )
 
         vllm_config = get_current_vllm_config()
+        from vllm.model_executor.layers.mamba.ops.marlin import (
+            select_mamba_marlin_kernels,
+        )
+
+        select_mamba_marlin_kernels(self, vllm_config)
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -690,6 +717,44 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         # Check if running on Blackwell (SM100+) for kernel tuning
         self.is_blackwell = current_platform.is_device_capability_family(100)
+        capability = current_platform.get_device_capability()
+        self._gb10_replayssm_profile_allowed = (
+            self.use_flashinfer_replayssm
+            and not envs.VLLM_BATCH_INVARIANT
+            and capability is not None
+            and capability.to_int() == 121
+            and self.tp_size == 1
+        )
+        self._z_stream = None
+        if (
+            self._gb10_replayssm_profile_allowed
+            and self.in_proj_groups == [("z",), MAMBA2_IN_PROJ_SLICES[1:]]
+            and (hidden_size, intermediate_size, n_groups) == (4096, 8192, 8)
+            and model_config is not None
+            and model_config.dtype == torch.bfloat16
+            and vllm_config.lora_config is None
+            and torch.cuda.get_device_properties().multi_processor_count == 48
+        ):
+            from vllm.model_executor.kernels.linear.nvfp4.marlin import (
+                MarlinNvFp4LinearKernel,
+            )
+            from vllm.model_executor.layers.quantization.modelopt_prq import (
+                PRQ2,
+                ModelOptPrqLinearMethod,
+            )
+
+            z_quant = self.z_proj.quant_method
+            remainder_quant = self.x_B_C_dt_proj.quant_method
+            if (
+                isinstance(z_quant, ModelOptPrqLinearMethod)
+                and z_quant.codec == PRQ2
+                and z_quant.group_size == 16
+                and isinstance(
+                    getattr(remainder_quant, "kernel", None), MarlinNvFp4LinearKernel
+                )
+            ):
+                self._z_stream = aux_stream()
+                self.z_proj._gb10_mamba_z_decode = True
 
     def _make_group(
         self,
@@ -752,13 +817,40 @@ class MambaMixer2(MambaBase, PluggableLayer):
             ssm_in = torch.cat([slices[name] for name in rest], dim=-1)
         return slices["z"], ssm_in
 
+    def _decode_z_stream(self, rows: int) -> torch.cuda.Stream | None:
+        if rows not in (1, 8, 16, 128) or not is_forward_context_available():
+            return None
+        metadata = get_forward_context().attn_metadata
+        mamba = metadata.get(self.prefix) if isinstance(metadata, dict) else None
+        if (
+            isinstance(mamba, Mamba2AttentionMetadata)
+            and mamba.num_prefills == 0
+            and mamba.num_decode_tokens > 0
+        ):
+            return self._z_stream
+        return None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         mup_vector: torch.Tensor | None = None,
     ):
         # 1. Gated MLP's linear projection
-        gate, projected_states = self._project_in(hidden_states)
+        z_stream = (
+            self._decode_z_stream(hidden_states.shape[0])
+            if self._z_stream is not None
+            else None
+        )
+        if z_stream is None:
+            gate, projected_states = self._project_in(hidden_states)
+        else:
+            # Conv and SSU depend on the remainder projection. The gate is
+            # first consumed by the norm after both branches finish.
+            projected_states = self.x_B_C_dt_proj(hidden_states)[0]
+            main_stream = torch.cuda.current_stream()
+            z_stream.wait_stream(main_stream)
+            with torch.cuda.stream(z_stream):
+                gate = self.z_proj(hidden_states)[0]
         if mup_vector is not None:
             assert len(self.in_proj_groups) == 1, "mup_vector needs a fused in_proj"
             projected_states = projected_states * mup_vector
@@ -787,6 +879,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # GatedRMSNorm internally applying SiLU to the gate
         # SiLU is applied internally before normalization, unlike standard
         # norm usage
+        if z_stream is not None:
+            main_stream.wait_stream(z_stream)
+            gate.record_stream(main_stream)
         hidden_states = self.norm(ssm_output, gate)
 
         # 5. Final linear projection
@@ -1298,6 +1393,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
                         cu_seqlens=fi_cu_seqlens,
                         max_seqlen=fi_max_seqlen,
                         enable_pdl=False,
+                        use_gb10_profile=(
+                            self._gb10_replayssm_profile_allowed
+                            and self.mamba_config.ssu_algorithm is None
+                        ),
                         state_scale=self.ssm_state_scale
                         if ssm_state_quantized
                         else None,

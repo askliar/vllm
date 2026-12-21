@@ -50,6 +50,10 @@ class GateLinear(ReplicatedLinear):
     split-K from the token count and skip the batch-invariant linear path.
     """
 
+    # Explicit prefill execution precision: canonical FP32 storage, BF16
+    # operand fragments, ordinary FP32 accumulation and FP32 logits.
+    _b12x_fp32_storage_bf16tc_prefill = True
+
     # (hidden_size, num_experts) pairs with an instantiated fp32 kernel.
     FP32_SUPPORTED_SHAPES = {
         (3072, 256),
@@ -108,6 +112,7 @@ class GateLinear(ReplicatedLinear):
         )
         self.out_dtype = out_dtype
         self.is_hopper = is_hopper
+        self._b12x_gate_compile_sm121 = current_platform.is_device_capability((12, 1))
         self.cdna_version = cdna_version
 
         # A quantized gate exposes no plain ``weight``, so every specialized
@@ -219,6 +224,10 @@ class GateLinear(ReplicatedLinear):
         if self.allow_bf16x3_router_gemm and is_hopper:
             self._register_sm90_bf16x3_warmup()
 
+        from .gate_prefill import register_gate_prefill
+
+        register_gate_prefill(self)
+
     def _register_sm90_bf16x3_warmup(self) -> None:
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is None:
@@ -302,6 +311,12 @@ class GateLinear(ReplicatedLinear):
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        from .gate_prefill import gate_prefill
+
+        output = gate_prefill(self, x)
+        if output is not None:
+            return self._return(output)
+
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+, bf16 in, fp32 out,
         # any dims w/ K divisible by 8)
         if (

@@ -57,6 +57,8 @@ def test_relu2_fp8_fusion_uses_registry():
     fused = Mock()
     act_fn = Mock()
     down_proj = Mock(side_effect=lambda x: (x, None))
+    # Not a calibrated PRQ ReLU2 Down: take the ordinary fused path.
+    down_proj._prq_relu2_down_prefill = False
 
     mlp = NemotronHMLP.__new__(NemotronHMLP)
     torch.nn.Module.__init__(mlp)

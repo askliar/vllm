@@ -23,6 +23,13 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.modelopt_block_quant_prefill import (
+    close_q8_latent_prefill,
+    q8_latent_prefill_owner,
+    register_q8_latent_output_join,
+    warm_q8_latent_prefill,
+    warm_q8_latent_output_join,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -63,6 +70,36 @@ def _modelopt_block_embedding_chunked_fake(
     weight: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, plan_handle: int
 ) -> None:
     return None
+
+
+def _q8_latent_input_regime_plan(layer, query, plan, config):
+    """Load-time optional exact-row Q8 input schedules, with generic fallbacks."""
+    if (
+        not getattr(layer, "prefix", "").endswith(".fc1_latent_proj")
+        or getattr(layer, "bias", None) is not None
+        or query.recipe != "q8_0"
+        or (query.out_features, query.in_features) != (1024, 4096)
+        or query.num_tokens < 1024
+    ):
+        return plan
+    from flashinfer.experimental.bolt.moe import nemotron_h_prefill
+    from vllm.model_executor.layers.quantization.modelopt_block_quant_prefill import (
+        _q8_ordinary_prefill_device,
+    )
+
+    factory = getattr(nemotron_h_prefill, "plan_q8_latent_input_regimes", None)
+    if factory is None or not _q8_ordinary_prefill_device(
+        layer.b12x_block_weight.values.device
+    ):
+        return plan
+    from flashinfer.experimental.bolt.preparation.device import detect_device
+
+    replacement = factory(
+        query,
+        exact_m=b12x_plan_capacity(config)[1],
+        device_identity=detect_device(layer.b12x_block_weight.values.device).identity,
+    )
+    return plan if replacement is None else replacement
 
 
 class ModelOptBlockQuantMoEMethod(FusedMoEMethodBase):
@@ -323,6 +360,7 @@ class ModelOptBlockQuantLinearMethod(LinearMethodBase):
 
         from vllm.model_executor.utils import replace_parameter
 
+        close_q8_latent_prefill(layer)
         api = get_b12x_blockscaled()
         assert api is not None
         config = get_current_vllm_config()
@@ -352,7 +390,7 @@ class ModelOptBlockQuantLinearMethod(LinearMethodBase):
                 layer.b12x_embedding_plans[dtype] = plan
         else:
             packed = api.pack_weight(weight, recipe=self.codec)
-            _, plan = plan_b12x_blockscaled(
+            query, plan = plan_b12x_blockscaled(
                 api,
                 config,
                 dict(
@@ -366,7 +404,10 @@ class ModelOptBlockQuantLinearMethod(LinearMethodBase):
             layer.b12x_block_weight = reuse_packed_weight_storage(
                 getattr(layer, "b12x_block_weight", None), packed
             )
-            layer.b12x_block_plan = plan
+            layer.b12x_block_plan = _q8_latent_input_regime_plan(
+                layer, query, plan, config
+            )
+            register_q8_latent_output_join(layer)
         if not self.is_embedding:
             replace_parameter(
                 layer, "weight", torch.empty(0, dtype=torch.uint8, device=weight.device)
@@ -401,6 +442,18 @@ class ModelOptBlockQuantLinearMethod(LinearMethodBase):
                         device=packed.values.device,
                     )
                     self.apply(layer, source)
+                warm_q8_latent_prefill(
+                    layer,
+                    get_b12x_blockscaled(),
+                    tuple(sorted(set(token_counts) | set(plans[0].token_counts))),
+                    output_dtype,
+                )
+                warm_q8_latent_output_join(
+                    layer,
+                    get_b12x_blockscaled(),
+                    tuple(sorted(set(token_counts) | set(plans[0].token_counts))),
+                    output_dtype,
+                )
 
         return B12xWarmupUnit(
             name=(
@@ -418,11 +471,14 @@ class ModelOptBlockQuantLinearMethod(LinearMethodBase):
             )
         api = get_b12x_blockscaled()
         assert api is not None
-        output = api.mm(
-            x.reshape(-1, x.shape[-1]).contiguous(),
-            layer.b12x_block_weight,
-            plan=layer.b12x_block_plan,
-            bias=bias,
+        source = x.reshape(-1, x.shape[-1]).contiguous()
+        owner = q8_latent_prefill_owner(layer, source, api, bias=bias)
+        output = (
+            owner.run(source, api)
+            if owner is not None
+            else api.mm(
+                source, layer.b12x_block_weight, plan=layer.b12x_block_plan, bias=bias
+            )
         )
         return output.view(*x.shape[:-1], layer.b12x_block_weight.out_features)
 

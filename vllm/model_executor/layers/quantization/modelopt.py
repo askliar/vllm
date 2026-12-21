@@ -85,9 +85,8 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.modelopt_prq import (
-    PRQ_PREFILL_ACTIVATIONS,
     PRQ_QUANT_ALGOS,
-    check_prq_recipe,
+    prq_recipe,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     trtllm_nvfp4_hidden_alignment,
@@ -2137,6 +2136,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         super().__init__(exclude_modules)
         self.kv_cache_quant_method = kv_cache_quant_method
         self.quantized_layers = quantized_layers
+        # Skips the per-layer mixed-format scan when no layer is PRQ.
+        self.has_prq = False
         for prefix, recipe in quantized_layers.items():
             codec = recipe.get("quant_algo", "").lower()
             if codec in B12X_BLOCK_CODECS and any(
@@ -2159,7 +2160,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     f"unsupported weight_scale_encoding for {prefix}: {recipe}"
                 )
             if codec.upper() in PRQ_QUANT_ALGOS:
-                check_prq_recipe(recipe, prefix)
+                prq_recipe(recipe, prefix)
+                self.has_prq = True
         self.fp8_config = fp8_config
         self.nvfp4_config = nvfp4_config
         self.w4a16_nvfp4_config = w4a16_nvfp4_config
@@ -2511,6 +2513,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         if isinstance(layer, RoutedExperts):
             _reject_w8a16_fp8_moe(quant_algo, prefix)
 
+        if self.has_prq:
+            from .modelopt_prq import get_prq_quant_method
+
+            if (
+                prq_method := get_prq_quant_method(self, layer, prefix, quant_algo)
+            ) is not None:
+                return prq_method
+            if quant_algo in PRQ_QUANT_ALGOS and isinstance(layer, RoutedExperts):
+                quant_algo = None
+
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
                 ModelOptBlockQuantLinearMethod,
@@ -2526,31 +2538,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             raise ValueError(
                 f"{quant_algo} requires a linear, embedding or routed experts"
             )
-
-        if quant_algo in PRQ_QUANT_ALGOS:
-            from .modelopt_prq import ModelOptPrqLinearMethod, ModelOptPrqMoEMethod
-
-            if isinstance(layer, RoutedExperts):
-                group_size, input_algo = self._routed_experts_recipe(
-                    prefix, quant_algo, PRQ_QUANT_ALGOS
-                )
-            else:
-                group_size = self.layer_group_size(prefix)
-            assert group_size is not None
-            key = input_quant_key(input_algo) if input_algo is not None else None
-            prefill = key if key in PRQ_PREFILL_ACTIVATIONS else None
-            if self.allow_disaggregated_quantization:
-                kind = "MoE" if isinstance(layer, RoutedExperts) else "linear"
-                _log_activation_choice(
-                    f"B12X {quant_algo} {kind}", input_algo, prefill is not None
-                )
-            if isinstance(layer, RoutedExperts):
-                return ModelOptPrqMoEMethod(
-                    layer.moe_config, quant_algo, group_size, prefill
-                )
-            if isinstance(layer, LinearBase):
-                return ModelOptPrqLinearMethod(quant_algo, group_size, prefill)
-            raise ValueError(f"{quant_algo} requires a linear or routed experts")
 
         if (
             quant_algo == "W4A16_NVFP4"
@@ -3600,6 +3587,50 @@ class ModelOptLinearMethod(LinearMethodBase):
             x,
             bias,
             lambda lyr, inp, b: self.kernel.apply_weights(layer=lyr, x=inp, bias=b),
+        )
+
+    def _native_shared_relu2_kernel_hook(self, name):
+        if (
+            self.spec.weight != kNvfp4Static
+            or self.spec.activation is not None
+            or type(self.fmt) not in (FormatScheme, _DropInputScale)
+        ):
+            return None
+        return getattr(self.kernel, name, None)
+
+    def bind_shared_relu2_activation(self, layer, act_fn):
+        binder = self._native_shared_relu2_kernel_hook("bind_shared_relu2_activation")
+        if binder is not None:
+            binder(layer, act_fn)
+
+    def bind_calibrated_shared_packet(self, layer, up_proj):
+        binder = self._native_shared_relu2_kernel_hook("bind_calibrated_shared_packet")
+        if binder is not None and binder(layer, up_proj):
+            self.try_apply_calibrated_shared_packet = (
+                self.kernel.try_apply_calibrated_shared_packet
+            )
+
+    def select_relu2_input_transform(self, layer, x, act_fn):
+        # Only the plain weight-only NVFP4 format may bypass Linear.forward.
+        # Custom format epilogues keep their existing activation/apply path.
+        if (
+            self.spec.weight != kNvfp4Static
+            or self.spec.activation is not None
+            or type(self.fmt) not in (FormatScheme, _DropInputScale)
+        ):
+            return None
+        selector = getattr(self.kernel, "select_relu2_input_transform", None)
+        return None if selector is None else selector(layer, x, act_fn)
+
+    def apply_with_input_transform(self, layer, x, *, input_transform):
+        if (
+            self.spec.weight != kNvfp4Static
+            or self.spec.activation is not None
+            or type(self.fmt) not in (FormatScheme, _DropInputScale)
+        ):
+            raise ValueError("selected native ReLU2 format changed")
+        return self.kernel.apply_with_input_transform(
+            layer, x, input_transform=input_transform
         )
 
 

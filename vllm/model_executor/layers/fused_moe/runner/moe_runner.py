@@ -743,6 +743,8 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
         shared_experts_input: torch.Tensor | None = None,
+        *,
+        norm_up_packet: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Invoke the fused moe layer.
 
@@ -795,6 +797,7 @@ class MoERunner(MoERunnerInterface):
             self.moe_config.hidden_dim_unpadded
             if self._quant_method.has_unpadded_output
             else 0,
+            **({} if norm_up_packet is None else {"norm_up_packet": norm_up_packet}),
         )
 
         #

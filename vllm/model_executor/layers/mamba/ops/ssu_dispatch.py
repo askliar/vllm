@@ -10,6 +10,7 @@ the backend defaults to 'cpu'.
 
 import inspect
 import math
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from functools import cache
@@ -383,6 +384,7 @@ _mamba_ssu_backend: MambaSSUBackend | None = None
 
 
 _flashinfer_replayssm_kernel: Callable[..., torch.Tensor] | None = None
+_flashinfer_replayssm_main_controls_supported = False
 
 
 @cache
@@ -406,6 +408,25 @@ def flashinfer_replayssm_supports_trees() -> bool:
     except ImportError:
         return False
     return "tree_mask" in inspect.signature(checkpointing_ssu).parameters
+
+
+def _gb10_replayssm_profile_tactic(batch: int, tokens: int) -> dict[str, object]:
+    """Select measured FP16/Philox5 launch presets for small-batch GB10 replay."""
+    if not (1 <= batch <= 4 and 1 <= tokens <= 8 and batch * tokens <= 16):
+        return {}
+    if batch == 3 and tokens == 5:
+        return {"algorithm": "monolith", "d_split": 2}
+    if batch <= 2:
+        if tokens >= 7:
+            return {"algorithm": "monolith", "d_split": 1}
+        return {
+            "algorithm": "two-kernel",
+            "d_split": 2,
+            "main_pipeline_stages": 2,
+            "main_ctas_per_sm": 5,
+            "precompute_heads_per_cta": 1,
+        }
+    return {}
 
 
 def selective_state_update_replayssm_flashinfer(
@@ -435,6 +456,7 @@ def selective_state_update_replayssm_flashinfer(
     enable_pdl: bool = False,
     state_scale: torch.Tensor | None = None,
     tree_mask: torch.Tensor | None = None,
+    use_gb10_profile: bool = False,
 ) -> torch.Tensor:
     """Run FlashInfer checkpointing SSU with model-owned tracker metadata.
 
@@ -464,6 +486,76 @@ def selective_state_update_replayssm_flashinfer(
     cb_scaled = cumAdt_vec = cb_old = None
     if scratch is not None:
         cb_scaled, cumAdt_vec, cb_old = scratch
+
+    # Keep explicit settings and unsupported layouts on normal selection.
+    launch_kwargs = {}
+    batch, tokens = x.shape[:2]
+    ring_length = 16 + tokens
+    projected_stride = x.stride(1) if tokens > 1 else x.stride(0)
+    if (
+        use_gb10_profile
+        and tree_mask is None
+        and cu_seqlens is None
+        and max_seqlen is None
+        and not enable_pdl
+        and enable_stochastic_rounding
+        and stochastic_rounding_philox_rounds == 5
+        and (batch == tokens == 1 or projected_stride in (10368, 18560))
+        and scratch is not None
+        and state.dtype == torch.float16
+        and tuple(state.shape[1:]) == (128, 64, 128)
+        and tuple(x.shape[2:]) == (128, 64)
+        and dt.shape == out.shape == x.shape
+        and tuple(B.shape) == tuple(C.shape) == (batch, tokens, 8, 128)
+        and A.dtype == torch.float32
+        and tuple(A.shape) == (128, 64, 128)
+        and A.stride()[1:] == (0, 0)
+        and D is not None
+        and dt_bias is not None
+        and tuple(D.shape) == tuple(dt_bias.shape) == (128, 64)
+        and dt.stride(-1) == D.stride(-1) == dt_bias.stride(-1) == 0
+        and all(t.dtype == torch.bfloat16 for t in (x, dt, B, C, out, D, dt_bias))
+        and dt_softplus
+        and tuple(x_cache.shape[1:]) == (128, ring_length, 64)
+        and tuple(B_cache.shape[1:]) == (8, ring_length, 128)
+        and tuple(dt_cache.shape[1:]) == (128, ring_length)
+        and x_cache.dtype == B_cache.dtype == torch.bfloat16
+        and dt_cache.dtype == torch.float32
+        and state.stride()[1:] == (8192, 128, 1)
+        and x_cache.stride()[1:] == (ring_length * 64, 64, 1)
+        and B_cache.stride()[1:] == (ring_length * 128, 128, 1)
+        and dt_cache.stride()[1:] == (ring_length, 1)
+        and x.stride()[2:] == out.stride()[2:] == (64, 1)
+        and B.stride()[2:] == C.stride()[2:] == (128, 1)
+        and dt.stride(2) == 1
+        and all(
+            (tokens == 1 or tensor.stride(1) == projected_stride)
+            and (batch == 1 or tensor.stride(0) == tokens * projected_stride)
+            for tensor in (x, dt, B, C)
+        )
+        and out.is_contiguous()
+        and indices is not None
+        and indices.dtype == torch.int32
+        and tuple(indices.shape) == (batch,)
+        and indices.is_contiguous()
+        and ring_start.dtype == prev_num_accepted_tokens.dtype == torch.int32
+        and not any(
+            name in os.environ
+            for name in (
+                "FLASHINFER_SSU_HEADS_PER_CTA",
+                "FLASHINFER_SSU_PRECOMPUTE_NUM_WARPS",
+                "FLASHINFER_SSU_MAIN_CTA_PER_SM",
+                "FLASHINFER_SSU_MAIN_PIPELINE_STAGES",
+            )
+        )
+    ):
+        launch_kwargs = _gb10_replayssm_profile_tactic(batch, tokens)
+        if (
+            launch_kwargs.get("algorithm") == "two-kernel"
+            and not _flashinfer_replayssm_main_controls_supported
+        ):
+            # Older compatible FlashInfer still serves the ordinary AUTO path.
+            launch_kwargs = {}
 
     if not enable_stochastic_rounding:
         rand_seed = None
@@ -500,6 +592,7 @@ def selective_state_update_replayssm_flashinfer(
         state_scale=state_scale,
         # Only a FlashInfer that verifies trees takes the argument.
         **({} if tree_mask is None else {"tree_mask": tree_mask}),
+        **launch_kwargs,
     )
 
 
@@ -519,6 +612,7 @@ def initialize_mamba_ssu_backend(
         return
 
     global _flashinfer_replayssm_kernel, _mamba_ssu_backend
+    global _flashinfer_replayssm_main_controls_supported
     backend = mamba_config.backend
 
     if backend == MambaBackendEnum.TRITON:
@@ -548,6 +642,7 @@ def initialize_mamba_ssu_backend(
         logger.info("Using %s Mamba SSU backend.", _mamba_ssu_backend.name)
 
     _flashinfer_replayssm_kernel = None
+    _flashinfer_replayssm_main_controls_supported = False
     if use_replayssm and backend == MambaBackendEnum.FLASHINFER:
         try:
             from flashinfer.mamba.checkpointing_ssu import checkpointing_ssu
@@ -555,6 +650,12 @@ def initialize_mamba_ssu_backend(
             raise ImportError(
                 "FlashInfer ReplaySSM requires a compatible flashinfer-python package"
             ) from e
+        from inspect import signature
+
+        parameters = signature(checkpointing_ssu).parameters
+        _flashinfer_replayssm_main_controls_supported = all(
+            name in parameters for name in ("main_pipeline_stages", "main_ctas_per_sm")
+        )
         _flashinfer_replayssm_kernel = checkpointing_ssu
     if use_replayssm:
         logger.info("Using %s ReplaySSM backend.", backend.value)

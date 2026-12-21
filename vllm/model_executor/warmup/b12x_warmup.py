@@ -38,6 +38,7 @@ def _collect_warmup_units(
 def _compile_warmup_units(
     units: Iterable[B12xWarmupUnit],
 ) -> Counter[str]:
+    units = tuple(units)
     warmed: Counter[str] = Counter()
     with torch.inference_mode():
         for unit in units:
@@ -45,6 +46,69 @@ def _compile_warmup_units(
             warmed[unit.name] += 1
         if warmed:
             torch.accelerator.synchronize()
+        finalizers = [unit.finalize for unit in units if unit.finalize is not None]
+        if finalizers:
+            from vllm.v1.worker.workspace import current_workspace_manager
+
+            manager = current_workspace_manager()
+            slot = manager._get_workspace_id()
+            arenas = tuple(manager._current_workspaces)
+            storage = tuple(
+                (
+                    None
+                    if arena is None
+                    else (arena.data_ptr(), arena.numel(), arena.element_size())
+                )
+                for arena in arenas
+            )
+            resources = tuple(
+                frozenset((key, id(value)) for key, value in slot.items())
+                for slot in manager._persistent_resources
+            )
+            locked = manager.is_locked()
+            # All sizing is complete. Replays can reuse scratch, but cannot grow
+            # it or add persistent resources and invalidate an earlier proof.
+            manager.lock()
+            try:
+                for finalize in finalizers:
+                    finalize()
+                    if (
+                        current_workspace_manager() is not manager
+                        or manager._get_workspace_id() != slot
+                        or len(manager._current_workspaces) != len(arenas)
+                        or any(
+                            a is not b
+                            for a, b in zip(arenas, manager._current_workspaces)
+                        )
+                        or storage
+                        != tuple(
+                            (
+                                None
+                                if arena is None
+                                else (
+                                    arena.data_ptr(),
+                                    arena.numel(),
+                                    arena.element_size(),
+                                )
+                            )
+                            for arena in manager._current_workspaces
+                        )
+                    ):
+                        raise RuntimeError("b12x finalizer changed workspace identity")
+                for unit in units:
+                    if unit.validate is not None:
+                        unit.validate()
+                if resources != tuple(
+                    frozenset((key, id(value)) for key, value in slot.items())
+                    for slot in manager._persistent_resources
+                ):
+                    raise RuntimeError("b12x finalizer changed persistent resources")
+                torch.accelerator.synchronize()
+            finally:
+                if locked:
+                    manager.lock()
+                else:
+                    manager.unlock()
     return warmed
 
 

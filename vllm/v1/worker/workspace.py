@@ -141,6 +141,18 @@ class WorkspaceManager:
         ubatch = dbo_current_ubatch_id() if self._num_ubatches > 1 else 0
         return ubatch * self._num_lanes + lane
 
+    def owns_current_storage(self, tensors: tuple[torch.Tensor, ...]) -> bool:
+        """Read-only current-slot check; never allocates or grows workspace."""
+        if not tensors:
+            return True
+        current = self._current_workspaces[self._get_workspace_id()]
+        return current is not None and all(
+            tensor.device == current.device
+            and tensor.untyped_storage().data_ptr()
+            == current.untyped_storage().data_ptr()
+            for tensor in tensors
+        )
+
     def get_persistent_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
         """Return the resource cached for `key` in the current ubatch and lane.
 

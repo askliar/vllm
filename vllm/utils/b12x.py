@@ -25,6 +25,8 @@ class B12xWarmupUnit:
     name: str
     key: Hashable
     compile: Callable[[], None]
+    finalize: Callable[[], None] | None = None
+    validate: Callable[[], None] | None = None
 
 
 _HAS_B12X = importlib.util.find_spec("b12x") is not None
@@ -39,16 +41,18 @@ def _import_submodule(module_name: str) -> ModuleType | None:
         return None
 
 
+# P1: the GB10 PRQ kernels live in FlashInfer's bolt fork of b12x; its
+# block-scaled GEMM, intrinsics and fused MoE replace b12x's.
 _B12X_SUBMODULES = {
     module_name: _import_submodule(module_name)
     for module_name in (
         "b12x.attention.paged",
-        "b12x.gemm.blockscaled",
+        "flashinfer.experimental.bolt.gemm.blockscaled",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
-        "b12x._lib.intrinsics",
+        "flashinfer.experimental.bolt._lib.intrinsics",
         "b12x.gemm.mxfp8_linear",
         "b12x.gemm.tensor_fp8_linear",
-        "b12x.moe.fused_moe",
+        "flashinfer.experimental.bolt.moe.fused_moe",
     )
 }
 
@@ -63,11 +67,11 @@ def _get_submodule(module_name: str) -> ModuleType | None:
 
 
 def get_b12x_blockscaled() -> ModuleType | None:
-    return _get_submodule("b12x.gemm.blockscaled")
+    return _get_submodule("flashinfer.experimental.bolt.gemm.blockscaled")
 
 
 def get_b12x_intrinsics() -> ModuleType | None:
-    return _get_submodule("b12x._lib.intrinsics")
+    return _get_submodule("flashinfer.experimental.bolt._lib.intrinsics")
 
 
 def get_b12x_mxfp8_linear() -> ModuleType | None:
@@ -79,7 +83,7 @@ def get_b12x_tensor_fp8_linear() -> ModuleType | None:
 
 
 def get_b12x_fused_moe() -> ModuleType | None:
-    return _get_submodule("b12x.moe.fused_moe")
+    return _get_submodule("flashinfer.experimental.bolt.moe.fused_moe")
 
 
 def get_b12x_paged_attention() -> ModuleType | None:

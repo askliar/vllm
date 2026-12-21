@@ -21,8 +21,18 @@ from vllm.utils.b12x import (
 )
 from vllm.utils.b12x import get_b12x_intrinsics as _import_b12x_intrinsics
 
+from .b12x_prefill import (
+    apply_shared_relu2,
+    bind_native_shared_packet,
+    close_shared_prefill,
+    select_shared_relu2_input_transform,
+    shared_prefill_owner,
+    try_native_shared_packet,
+    validate_native_shared_packets,
+    warm_native_shared_packets,
+    warm_shared_prefill,
+)
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
-
 
 @torch.library.custom_op("vllm::b12x_disagg_mm", mutates_args=())
 def _b12x_disagg_mm(
@@ -36,7 +46,7 @@ def _b12x_disagg_mm(
     prefill_a4: bool,
 ) -> torch.Tensor:
     # Keep the precision decision inside the op across torch.compile traces.
-    from b12x.gemm.blockscaled._ops import _functional
+    from flashinfer.experimental.bolt.gemm.blockscaled._ops import _functional
 
     mode = "quantized" if is_prefill_only() == prefill_a4 else "a16"
     return _functional(
@@ -50,7 +60,7 @@ def _b12x_disagg_mm_fake(x, values, *args):
 
 
 def b12x_disagg_mm(x, packed, plan, input_scale, prefill: QuantKey | None, bias=None):
-    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from flashinfer.experimental.bolt.gemm.blockscaled._a16 import _weight_parts
 
     values, scales, global_scale, _ = _weight_parts(packed)
     out = _b12x_disagg_mm(
@@ -218,7 +228,32 @@ class B12xNvFp4LinearKernel(NvFp4LinearKernel):
 
 
 class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
-    """BF16 x NVFP4 GEMM without activation quantization."""
+    """Stored NVFP4 with BF16 decode and eligible native-shared A4 prefill.
+
+    The cold HF flag ``_b12x_native_shared_prefill_a4=False`` preserves shared
+    A16 prefill. Other shapes, mixed/decode calls and resources keep existing
+    behavior. No second weight representation is created."""
+
+    def bind_shared_relu2_activation(self, layer, act_fn):
+        from weakref import ref
+
+        if getattr(layer, "prefix", "").endswith(".shared_experts.down_proj"):
+            layer._b12x_shared_packet_activation = ref(act_fn)
+
+    def bind_calibrated_shared_packet(self, layer, up_proj):
+        return bind_native_shared_packet(layer, up_proj)
+
+    def try_apply_calibrated_shared_packet(self, layer, up_proj, source, act_fn):
+        return try_native_shared_packet(layer, up_proj, source, act_fn)
+
+    def select_relu2_input_transform(self, layer, x, act_fn):
+        return select_shared_relu2_input_transform(layer, x, act_fn)
+
+    def apply_with_input_transform(self, layer, x, *, input_transform):
+        api = _import_b12x_blockscaled()
+        if api is None:
+            raise RuntimeError("selected native ReLU2 backend became unavailable")
+        return apply_shared_relu2(layer, x, api, input_transform=input_transform)
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
@@ -234,6 +269,13 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         return None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        close_shared_prefill(layer)
+        model_config = getattr(get_current_vllm_config(), "model_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+        shared_a4 = getattr(hf_config, "_b12x_native_shared_prefill_a4", True)
+        if type(shared_a4) is not bool:
+            raise ValueError("_b12x_native_shared_prefill_a4 must be a bool")
+        layer.b12x_native_shared_prefill_a4 = shared_a4
         super().process_weights_after_loading(layer)
         blockscaled = _import_b12x_blockscaled()
         assert blockscaled is not None
@@ -276,12 +318,37 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         token_counts: tuple[int, ...],
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
-        return b12x_linear_warmup(
+        unit = b12x_linear_warmup(
             layer.b12x_nvfp4_packed_weight,
             layer.b12x_nvfp4_plan,
             layer.input_global_scale_inv if self.activation_keys else None,
             token_counts,
             output_dtype,
+        )
+        # The Harris shared prefill owners run only without the disaggregated
+        # prefill activation (#74778).
+        if self.activation_keys is not None:
+            return unit
+        capacity = max(token_counts, default=0)
+        packet = getattr(layer, "_b12x_shared_packet_up_proj", None) is not None
+
+        def compile() -> None:
+            unit.compile()
+            warm_shared_prefill(layer, _import_b12x_blockscaled(), capacity)
+            if packet:
+                warm_native_shared_packets(layer, capacity)
+
+        return B12xWarmupUnit(
+            name="NVFP4 W4A16",
+            # Every layer owns a plan that must be prepared before capture.
+            key=(type(self), layer.b12x_nvfp4_plan.handle, output_dtype),
+            compile=compile,
+            finalize=(lambda: warm_native_shared_packets(layer, capacity, refresh=True))
+            if packet
+            else None,
+            validate=(lambda: validate_native_shared_packets(layer))
+            if packet
+            else None,
         )
 
     def apply_weights(
@@ -319,6 +386,10 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 self.activation_keys[0],
                 bias,
             )
+        elif (owner := shared_prefill_owner(layer, x_2d, blockscaled)) is not None:
+            output = owner.run(x_2d, blockscaled)
+            if bias is not None:
+                output = output + bias
         else:
             output = blockscaled.mm(
                 x_2d, packed, plan=plan, required_mode="a16", bias=bias

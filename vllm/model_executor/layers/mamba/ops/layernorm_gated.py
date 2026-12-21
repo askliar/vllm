@@ -5,7 +5,7 @@
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
@@ -30,6 +30,7 @@ def _layer_norm_fwd_1pass_kernel(
     HAS_Z: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
+    ROUND_BEFORE_WEIGHT: tl.constexpr,
 ):
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
@@ -40,7 +41,8 @@ def _layer_norm_fwd_1pass_kernel(
         Z += row * stride_z_row + group * N
     if not IS_RMS_NORM:
         Mean += group * M
-    Rstd += group * M
+    if not ROUND_BEFORE_WEIGHT:
+        Rstd += group * M
     W += group * N
     if HAS_BIAS:
         B += group * N
@@ -49,7 +51,10 @@ def _layer_norm_fwd_1pass_kernel(
     x = tl.load(X + cols, mask=cols < N, other=0.0).to(tl.float32)
     if HAS_Z and not NORM_BEFORE_GATE:
         z = tl.load(Z + cols, mask=cols < N).to(tl.float32)
-        x *= z * tl.sigmoid(z)
+        if ROUND_BEFORE_WEIGHT:
+            x *= tl.div_rn(z, 1.0 + tldevice.exp(-z))
+        else:
+            x *= z * tl.sigmoid(z)
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=0) / N
         tl.store(Mean + row, mean)
@@ -58,14 +63,19 @@ def _layer_norm_fwd_1pass_kernel(
     else:
         xbar = tl.where(cols < N, x, 0.0)
         var = tl.sum(xbar * xbar, axis=0) / N
-    rstd = 1 / tl.sqrt(var + eps)
-    tl.store(Rstd + row, rstd)
+    if ROUND_BEFORE_WEIGHT:
+        rstd = tl.rsqrt(var + eps)
+    else:
+        rstd = 1 / tl.sqrt(var + eps)
+        tl.store(Rstd + row, rstd)
     # Normalize and apply linear transformation
     mask = cols < N
     w = tl.load(W + cols, mask=mask).to(tl.float32)
     if HAS_BIAS:
         b = tl.load(B + cols, mask=mask).to(tl.float32)
     x_hat = (x - mean) * rstd if not IS_RMS_NORM else x * rstd
+    if ROUND_BEFORE_WEIGHT:
+        x_hat = x_hat.to(X.dtype.element_ty).to(tl.float32)
     y = x_hat * w + b if HAS_BIAS else x_hat * w
     if HAS_Z and NORM_BEFORE_GATE:
         z = tl.load(Z + cols, mask=mask).to(tl.float32)
@@ -84,6 +94,7 @@ def _layer_norm_fwd(
     group_size=None,
     norm_before_gate=True,
     is_rms_norm=False,
+    round_before_weight=False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -110,7 +121,11 @@ def _layer_norm_fwd(
         if not is_rms_norm
         else None
     )
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    rstd = (
+        None
+        if round_before_weight
+        else torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    )
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
@@ -137,13 +152,23 @@ def _layer_norm_fwd(
             BLOCK_N=BLOCK_N,
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
+            ROUND_BEFORE_WEIGHT=round_before_weight,
             num_warps=num_warps,
+            **({"enable_fp_fusion": False} if round_before_weight else {}),
         )
     return out, mean, rstd
 
 
 def rms_norm_gated(
-    x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_gate=True
+    x,
+    weight,
+    bias,
+    z=None,
+    eps=1e-6,
+    group_size=None,
+    norm_before_gate=True,
+    *,
+    round_before_weight=False,
 ):
     x_shape_og = x.shape
     # reshape input data into 2D tensor
@@ -167,6 +192,7 @@ def rms_norm_gated(
         group_size=group_size,
         norm_before_gate=norm_before_gate,
         is_rms_norm=True,
+        round_before_weight=round_before_weight,
     )
 
     return y.reshape(x_shape_og)

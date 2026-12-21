@@ -64,6 +64,9 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
 )
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    runner_host_partition,
+)
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import (
@@ -2375,6 +2378,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                # #74778 decides the phase (prefill_only); the partition only
+                # carries the unpadded row counts that the GB10 prefill paths need.
+                host_token_partition=None
+                if dummy_run or is_profile or not batch_desc.prefill_only
+                else runner_host_partition(
+                    self, scheduler_output, input_batch, batch_desc.num_ubatches
+                ),
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
