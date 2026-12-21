@@ -489,7 +489,7 @@ class NemotronHMoEDecoderLayer(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         # The loader calls module hooks after their quantized children.
-        if self._b12x_calibrated_norm_layer_idx == 5:
+        if self._b12x_calibrated_norm_layer_idx in (5, 23):
             register_calibrated_norm_moe(self)
         if os.getenv("VLLM_B12X_BOLT_MIXED_DECODE", "1") != "1":
             return

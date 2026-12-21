@@ -703,7 +703,18 @@ def prepare_native_norm_up(layer, up_proj, source, act_fn):
     if source.ndim != 2 or source.shape[1] != 4096 or source.shape[0] not in (1024, 2048, 4096, 8192):
         return None
     pair = getattr(layer, "_b12x_shared_packet_pairs", {}).get(source.shape[0])
-    if pair is None or pair.up_weight.codec != "prq2_g16":
+    if pair is None:
+        return None
+    codec = pair.up_weight.codec
+    if codec == "prq3_g16":
+        query = pair.packet.up.query
+        rows = source.shape[0]
+        if (
+            query.recipe != codec or rows not in (1024, 8192) or query.num_tokens != 8192
+            or query.expected_m not in (None, rows)
+        ):
+            return None
+    elif codec != "prq2_g16":
         return None
     ready = _native_shared_packet_lease(layer, up_proj, source, act_fn)
     if ready is None:

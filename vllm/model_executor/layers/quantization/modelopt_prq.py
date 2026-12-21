@@ -1551,8 +1551,134 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         """Cold MLP binding; no plans, device queries or synthetic phase context."""
         self._shared_relu2_startup_binding = (weakref.ref(layer), weakref.ref(act_fn))
 
+    def _bind_native_shared_up_packet(self, layer, up_proj):
+        suffix = ".layers.70.mixer.shared_experts.down_proj"
+        if (
+            not self.prefix.endswith(suffix)
+            or getattr(layer, "prefix", None) != self.prefix
+            or getattr(up_proj, "prefix", None) != self.prefix.removesuffix("down_proj") + "up_proj"
+            or self.codec != PRQ3 or self.group_size != 128
+            or getattr(layer, "tp_size", None) != 1 or getattr(up_proj, "tp_size", None) != 1
+            or getattr(layer, "bias", None) is not None or getattr(up_proj, "bias", None) is not None
+            or get_current_vllm_config().parallel_config.use_ubatching
+        ):
+            return False
+        from vllm.model_executor.kernels.linear.nvfp4.b12x import B12xNvFp4W4A16LinearKernel
+        from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
+
+        method = getattr(up_proj, "quant_method", None)
+        if (
+            type(method) is not ModelOptLinearMethod
+            or type(method.kernel) is not B12xNvFp4W4A16LinearKernel
+            or method._native_shared_relu2_kernel_hook("bind_calibrated_shared_packet") is None
+        ):
+            return False
+        self._native_shared_up_proj = weakref.ref(up_proj)
+        return True
+
+    def _warm_native_shared_up_packet(self, rows, transform, *, refresh):
+        bridge = getattr(self, "_native_shared_up_proj", None)
+        up_proj = bridge() if bridge is not None else None
+        down = self.runtime
+        if (
+            up_proj is None or rows not in (1024, 8192) or transform != "relu2_cuda_then_bf16_v1"
+            or getattr(up_proj, "b12x_native_shared_prefill_a4", False) is not True
+            or not down.shared_prefill_capture or down.packed.codec != "prq3"
+            or down.packed.prq_sf_domain != "raw_signed" or down.packed.w2s_alpha is not None
+        ):
+            return
+        from flashinfer.experimental.bolt.gemm.blockscaled import _preparation
+        from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill as native
+
+        key = (rows, transform)
+        source = torch.zeros((rows, 4096), dtype=torch.bfloat16, device=down.device)
+        api = get_b12x_blockscaled()
+        owner = native.shared_prefill_owner(up_proj, source, api, warmup=True)
+        if owner is None or owner.activation_scale is None:
+            return
+        plan = down.prefill_relu2_roles[key]
+        packets = getattr(self, "_native_shared_up_packets", None)
+        if refresh:
+            selected = None if packets is None else packets.get(rows)
+            if selected is None:
+                return
+            _, old_up, old_plan, old_up_prepared, old_down_prepared, bank, active = selected
+            if (
+                old_up is not owner or old_plan is not plan or old_up_prepared is not owner.plan.prepared
+                or old_down_prepared is not plan.prepared or bank is not down.packed or active is not down.activation_scale
+            ):
+                raise RuntimeError("native Shared Up packet startup changed its original owners")
+            self._native_shared_up_ready = True
+            return
+        factory = getattr(_preparation, "_prepare_native_up_shared_packet", None)
+        if factory is None:
+            return
+        # Warm the actual ordinary Up so it owns the same resident A4 arena as
+        # stock. The transformed Down already warmed before selecting this pair.
+        owner.run(source, api)
+        packet = factory(owner.plan, plan, rows)
+        if packet is not None:
+            if packets is None:
+                packets = self._native_shared_up_packets = {}
+            packets[rows] = (
+                packet, owner, plan, owner.plan.prepared, plan.prepared, down.packed, down.activation_scale,
+            )
+
+    def _try_native_shared_up_packet(self, layer, up_proj, x, act_fn):
+        from flashinfer.experimental.bolt._lib.compile_plan import _RESIDENT_PROGRAMS, program_keys
+        from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill as native
+        from vllm.model_executor.layers.quantization.utils import prq_caller_outputs
+        from vllm.v1.worker.workspace import is_workspace_manager_initialized
+
+        rows = x.shape[0] if x.ndim == 2 else 0
+        selected = self._native_shared_up_packets.get(rows)
+        if selected is None:
+            return None
+        packet, up, down_plan, up_prepared, down_prepared, down_bank, down_ag = selected
+        down = self.runtime
+        transform = "relu2_cuda_then_bf16_v1"
+        if (
+            not getattr(self, "_native_shared_up_ready", False)
+            or self._native_shared_up_proj() is not up_proj
+            or getattr(layer, "_prq_relu2_down_prefill", False) is not True
+            or getattr(up_proj, "bias", None) is not None or getattr(layer, "bias", None) is not None
+            or getattr(up_proj, "b12x_native_shared_prefill_a4", False) is not True
+            or x.shape != (rows, 4096) or x.dtype != torch.bfloat16 or x.device != down.device
+            or not x.is_contiguous() or x.data_ptr() % 16 or not is_workspace_manager_initialized()
+            or not pure_prefill_proven(rows) or _on_shared_experts_stream() or not down._relu2_stream_ok()
+            or self._shared_relu2_transform(act_fn) != transform
+            or down.prefill_relu2_roles.get((rows, transform)) is not down_plan
+            or down.packed is not down_bank or down.activation_scale is not down_ag
+            or up.plan.prepared is not up_prepared or up_prepared.closed
+            or down_plan.prepared is not down_prepared or down_prepared.closed
+        ):
+            return None
+        # The same retained native owner, query and scalar serve all calls.
+        owner = getattr(up_proj, "_b12x_shared_prefill_owners", {}).get(up.plan.query)
+        if owner is not up:
+            return None
+        up.validate(up_proj.b12x_nvfp4_packed_weight, activation_scale=up_proj._b12x_shared_prefill_activation_scale)
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            key, = program_keys(packet.producer)
+            if key not in _RESIDENT_PROGRAMS or not down._prefill_capture_selected(rows):
+                return None
+        up_work = native._a4_arena(down.device, up.required)[:packet.up.required_workspace]
+        down_work = down._prefill_capture_workspace(rows, transform=transform)[:packet.down.required_workspace]
+        logical = x.new_empty((rows, 5376))
+        out = prq_caller_outputs.shared_output(down_bank, logical)
+        if out is None:
+            out = x.new_empty((rows, 4096))
+        up.captured = up.captured or capturing
+        with up.session.capture() if capturing else nullcontext():
+            return packet.run(x, up.weight, down_bank, up.activation_scale, down_ag, out,
+                              (up_work, down_work, logical))
+
+
     def bind_calibrated_shared_packet(self, layer, up_proj):
         """Cold association of the two original Shared projections."""
+        if self._bind_native_shared_up_packet(layer, up_proj):
+            return
         up_method = getattr(up_proj, "quant_method", None)
         if (
             type(up_method) is not ModelOptPrqLinearMethod
@@ -1610,6 +1736,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
     def try_apply_calibrated_shared_packet(self, layer, up_proj, x, act_fn):
         """Launch the resident pair, or keep the original Up and Down call."""
+        if getattr(self, "_native_shared_up_packets", None):
+            return self._try_native_shared_up_packet(layer, up_proj, x, act_fn)
         from flashinfer.experimental.bolt._lib.compile_plan import program_keys
         from vllm.model_executor.layers.quantization.utils import prq_caller_outputs
         from vllm.v1.worker.workspace import (
@@ -1805,6 +1933,9 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                         packet_up_runtime._run(source, None, False)
         if not refresh:
             self._prepare_calibrated_shared_up((*widths, *middle_rows), transform)
+        if getattr(self, "_native_shared_up_proj", None) is not None:
+            for rows in widths:
+                self._warm_native_shared_up_packet(rows, transform, refresh=refresh)
         if refresh:
             after = tuple(
                 runtime._prefill_capture_state(runtime.prefill_relu2_roles[(m, transform)])

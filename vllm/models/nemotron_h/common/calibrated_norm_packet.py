@@ -50,6 +50,10 @@ def _prepared(decoder, hidden, residual, weight):
         hidden.ndim != 2
         or hidden.shape[1] != 4096
         or hidden.shape[0] not in (1024, 2048, 4096, 8192)
+        or (
+            decoder._b12x_calibrated_norm_layer_idx == 23
+            and hidden.shape[0] not in (1024, 8192)
+        )
         or tuple(residual.shape) != tuple(hidden.shape)
         or tuple(weight.shape) != (4096,)
         or norm.variance_epsilon != 1e-5
@@ -170,6 +174,11 @@ def register_calibrated_norm_moe(decoder):
         ordinary_prefill_device,
     )
 
+    layer = decoder._b12x_calibrated_norm_layer_idx
+    if layer not in (5, 23):
+        return
+    recipe = "prq2_g16" if layer == 5 else "prq3_g16"
+    capacities = (1024, 8192) if layer == 5 else (8192,)
     mixer = decoder.mixer
     shared = mixer.shared_experts
     if (
@@ -185,8 +194,8 @@ def register_calibrated_norm_moe(decoder):
     if (
         up is None
         or not up.shared_prefill_capture
-        or up.capacity not in (1024, 8192)
-        or up.packed.codec != "prq2_g16"
+        or up.capacity not in capacities
+        or up.packed.codec != recipe
         or up.packed.prq_sf_domain != "raw_signed"
         or up.packed.w2s_alpha is not None
         or (up.k, up.outputs) != (4096, 5376)
