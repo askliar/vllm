@@ -580,7 +580,7 @@ def test_calibrated_large_middle_selection(monkeypatch, advertised, enabled):
         monkeypatch.delattr(planner, "large_fused_rows", raising=False)
     else:
         monkeypatch.setattr(planner, "large_fused_rows", advertised, raising=False)
-    source = NS(prq_codec="p2", prq2_group_size=128, prq2_w2_group_size=128)
+    source = NS(prq_codec="p2", prq2_group_size=128)
     bank = NS(packing=moe.WeightPacking.PRQ2_COMPACT_N_MAJOR)
     experts = NS(
         num_experts=512,
@@ -610,7 +610,6 @@ def test_calibrated_large_middle_selection(monkeypatch, advertised, enabled):
             (experts, "num_experts", 384),  # E448/I2560 has its own calibrated role.
             (experts, "intermediate_size", 2304),
             (runtime, "hidden", 2048),
-            (source, "prq2_w2_group_size", 32),
             (source, "prq2_group_size", 32),
             (bank, "packing", None),
         ):
@@ -643,7 +642,7 @@ def test_calibrated_l10_nonfused_middle_selection(monkeypatch, advertised, enabl
         monkeypatch.delattr(planner, "nonfused_middle_rows", raising=False)
     else:
         monkeypatch.setattr(planner, "nonfused_middle_rows", advertised, raising=False)
-    source = NS(prq_codec="p2", prq2_group_size=128, prq2_w2_group_size=128)
+    source = NS(prq_codec="p2", prq2_group_size=128)
     bank = NS(packing=moe.WeightPacking.PRQ2_COMPACT_N_MAJOR)
     experts = NS(
         num_experts=256,
@@ -673,7 +672,6 @@ def test_calibrated_l10_nonfused_middle_selection(monkeypatch, advertised, enabl
             (experts, "num_experts", 448),
             (experts, "intermediate_size", 2560),
             (runtime, "hidden", 2048),
-            (source, "prq2_w2_group_size", 32),
             (source, "prq2_group_size", 32),
             (bank, "packing", None),
         ):
@@ -723,7 +721,7 @@ def test_calibrated_large_e448_advertised_fusion(monkeypatch, advertised, enable
         monkeypatch.delattr(planner, "e448_i2560_fused_rows")
     else:
         monkeypatch.setattr(planner, "e448_i2560_fused_rows", advertised)
-    source = NS(prq_codec="p2", prq2_group_size=128, prq2_w2_group_size=128)
+    source = NS(prq_codec="p2", prq2_group_size=128)
     bank = NS(packing=moe.WeightPacking.PRQ2_COMPACT_N_MAJOR)
     experts = NS(
         num_experts=448,
@@ -745,7 +743,7 @@ def test_calibrated_large_e448_advertised_fusion(monkeypatch, advertised, enable
         assert owner._select(rows, 21) is None
         assert owner._select(rows + 1, 22) is None
         with monkeypatch.context() as guard:
-            guard.setattr(source, "prq2_w2_group_size", 32)
+            guard.setattr(source, "prq2_group_size", 32)
             assert owner._select(rows, 22) is None
         with monkeypatch.context() as guard:
             guard.setattr(prefill, "ordinary_prefill_device", lambda device: False)
@@ -772,7 +770,7 @@ def test_calibrated_e320_unit_g_capability(monkeypatch, advertised, unit, enable
         monkeypatch.delattr(planner, "e320_i2560_fused_rows", raising=False)
     else:
         monkeypatch.setattr(planner, "e320_i2560_fused_rows", advertised, raising=False)
-    source = NS(prq_codec="p2", prq2_group_size=128, prq2_w2_group_size=128)
+    source = NS(prq_codec="p2", prq2_group_size=128)
     packing = NS(packing=moe.WeightPacking.PRQ2_COMPACT_N_MAJOR)
     experts = NS(
         num_experts=320,
@@ -798,7 +796,7 @@ def test_calibrated_e320_unit_g_capability(monkeypatch, advertised, unit, enable
         guard.setattr(prefill, "ordinary_prefill_device", lambda device: False)
         assert owner._select(1024, 22) is None
     with monkeypatch.context() as guard:
-        guard.setattr(source, "prq2_w2_group_size", 32)
+        guard.setattr(source, "prq2_group_size", 32)
         assert owner._select(1024, 22) is None
 
 
@@ -829,7 +827,7 @@ def test_calibrated_i2304_unit_g_capability(monkeypatch, advertised, unit, enabl
         monkeypatch.setattr(
             planner, "i2304_unit_g_fused_cells", advertised, raising=False
         )
-    source = NS(prq_codec="p2", prq2_group_size=128, prq2_w2_group_size=128)
+    source = NS(prq_codec="p2", prq2_group_size=128)
     packing = NS(packing=moe.WeightPacking.PRQ2_COMPACT_N_MAJOR)
     experts = NS(
         num_experts=256,
@@ -880,7 +878,7 @@ def test_calibrated_i2304_unit_g_capability(monkeypatch, advertised, unit, enabl
         guard.setattr(prefill, "ordinary_prefill_device", lambda device: False)
         assert owner._select(1024, 22) is None
     with monkeypatch.context() as guard:
-        guard.setattr(source, "prq2_w2_group_size", 32)
+        guard.setattr(source, "prq2_group_size", 32)
         assert owner._select(1024, 22) is None
 
 
@@ -920,7 +918,7 @@ def test_calibrated_i2048_unit_g_capability(
         monkeypatch.setattr(
             planner, "i2048_unit_g_fused_cells", advertised, raising=False
         )
-    source = NS(prq_codec="p2", prq2_group_size=128, prq2_w2_group_size=128)
+    source = NS(prq_codec="p2", prq2_group_size=128)
     packing = NS(packing=moe.WeightPacking.PRQ2_COMPACT_N_MAJOR)
     for experts in (256, 384):
         weight_owner = NS(
@@ -965,5 +963,5 @@ def test_calibrated_i2048_unit_g_capability(
             guard.setattr(prefill, "ordinary_prefill_device", lambda device: False)
             assert owner._select(1024, 22) is None
         with monkeypatch.context() as guard:
-            guard.setattr(source, "prq2_w2_group_size", 32)
+            guard.setattr(source, "prq2_group_size", 32)
             assert owner._select(1024, 22) is None

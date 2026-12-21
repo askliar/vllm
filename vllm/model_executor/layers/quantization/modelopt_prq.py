@@ -93,7 +93,6 @@ class PrqCodec:
     seed_cols: int = 1  # seed columns per seed_weights weights
     group_sizes: tuple[int, ...] = (128,)  # routed scale groups
     dense_group_sizes: tuple[int, ...] = (128,)  # dense scale groups
-    w2_group_sizes: tuple[int, ...] = ()  # extra routed FC2 groups (FC1 128)
     staged_prefill_required: bool = False  # no fused A4 kernel above 128 tokens
     default_codebook: str | None = None  # PRQ1 seed codebook
 
@@ -111,7 +110,6 @@ class PrqCodec:
         self,
         moe,
         group_size: int,
-        w2_group_size: int,
         codebook: str | None = None,
         w2s: bool = False,
         static_input: bool = False,
@@ -124,8 +122,6 @@ class PrqCodec:
             extra["prq_static_input"] = True
         if self.b12x_codec != "p2":
             extra["prq_codec"] = self.b12x_codec
-        if w2_group_size != group_size:
-            extra["prq2_w2_group_size"] = w2_group_size
         if codebook is not None:
             extra["p1_codebook"] = codebook
         return moe.PackedSource(format="prq2", prq2_group_size=group_size, **extra)
@@ -214,14 +210,11 @@ def prq_recipe(recipe: dict[str, Any], prefix: str) -> PrqRecipe:
     w2_group = recipe.get("moe_w2_group_size", group)
     # Dense-only groups are checked again where a routed layer uses them.
     groups = codec.group_sizes + codec.dense_group_sizes
-    if group not in groups or (
-        w2_group != group and (group != 128 or w2_group not in codec.w2_group_sizes)
-    ):
+    if group not in groups or w2_group != group:
         raise ValueError(
             f"unsupported {codec.quant_algo} recipe for {prefix}: {recipe}; expected "
             f"group_size in {tuple(sorted(set(groups), reverse=True))} and "
             "moe_w2_group_size equal to it"
-            + (f" or in {codec.w2_group_sizes}" if codec.w2_group_sizes else "")
         )
     book = None
     if codec.default_codebook is not None:
@@ -2218,7 +2211,6 @@ class PrqMoERuntime:
                 source=recipe.codec.moe_source(
                     moe,
                     recipe.group_size,
-                    recipe.w2_group_size,
                     recipe.codebook,
                     w2s=self.w2s,
                     static_input=input_scales is not None,
@@ -2432,9 +2424,8 @@ class PrqMoERuntime:
                 source.prq_codec,
                 source.p1_codebook,
                 source.prq2_group_size,
-                source.prq2_w2_group_size,
             )
-            != ("p1", "dual32", 128, 128)
+            != ("p1", "dual32", 128)
             or not source.prq_static_input
             or source.prq_w2s
             or plan.prepared_format.packing.value != "prq1_compact_paired"
@@ -2453,7 +2444,7 @@ class PrqMoERuntime:
         if (
             not (
                 self.small_group_n_major
-                or source.prq2_group_size == source.prq2_w2_group_size == 128
+                or source.prq2_group_size == 128
             )
             or self.hidden != 1024
             or self.layout.nonlinearity != "relu2"

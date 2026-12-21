@@ -32,8 +32,7 @@ def _routed_width_supported(runtime, rows):
     return (
         plan.prepared_format.packing.value == "prq2_compact_n_major"
         and source.format.value == "prq2"
-        and (source.prq_codec, source.prq2_group_size, source.prq2_w2_group_size)
-        == ("p2", 128, 128)
+        and (source.prq_codec, source.prq2_group_size) == ("p2", 128)
         and not source.prq_w2s
         and plan.activation.io_dtype is torch.bfloat16
         and plan.activation.a16_max_tokens >= rows

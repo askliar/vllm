@@ -80,7 +80,7 @@ def _format_key(mixer, runtime):
         geometry.intermediate_size,
         source.prq_codec,
         source.prq2_group_size,
-        source.prq2_w2_group_size,
+        source.prq2_group_size,  # FC2 group: always the FC1 group
         weight_plan.prepared_format.packing.value,
         _shared_format(shared.up_proj),
         _shared_format(shared.down_proj),

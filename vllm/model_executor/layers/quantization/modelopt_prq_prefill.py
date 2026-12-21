@@ -388,7 +388,7 @@ class PrqRoutedPrefill:
 
     def row_format(self) -> str | None:
         source = self.runtime.experts.plan.source
-        groups = (source.prq2_group_size, source.prq2_w2_group_size)
+        groups = (source.prq2_group_size,) * 2  # FC1 and FC2 share the group
         experts, hidden, inter = geometry = self._geometry()
         if source.prq_codec == "p2" and groups == (32, 32):
             if geometry == (512, 1024, 2304):
@@ -554,7 +554,7 @@ class PrqRoutedPrefill:
         source = self.runtime.experts.plan.source
         return (
             source.prq_codec == "p2"
-            and source.prq2_group_size == source.prq2_w2_group_size == 128
+            and source.prq2_group_size == 128
             and self.runtime.experts.plan.prepared_format.packing
             is getattr(self.runtime.moe.WeightPacking, "PRQ2_COMPACT_N_MAJOR", None)
             and hidden == 1024
@@ -736,7 +736,6 @@ class PrqRoutedPrefill:
         if (
             getattr(source, "prq_codec", None) not in (None, "p2")
             or getattr(source, "prq2_group_size", None) != 128
-            or getattr(source, "prq2_w2_group_size", None) not in (None, 128)
             or experts.plan.prepared_format.packing
             is not getattr(moe.WeightPacking, "PRQ2_COMPACT_N_MAJOR", None)
             or representation is None

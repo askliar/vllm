@@ -710,9 +710,8 @@ class MixedDecodeDispatch:
                     source.prq_codec,
                     source.p1_codebook,
                     source.prq2_group_size,
-                    source.prq2_w2_group_size,
                 )
-                != ("p1", "dual32", 128, 128)
+                != ("p1", "dual32", 128)
                 or not source.prq_static_input
                 or source.prq_w2s
                 or weight_plan.prepared_format.packing.value != "prq1_compact_paired"
