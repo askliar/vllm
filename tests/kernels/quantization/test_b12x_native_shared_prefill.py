@@ -521,6 +521,7 @@ def test_unqualified_calls_use_unchanged_default_mm(services, reason, rows):
     assert state.body_calls[-1][2] == {
         "plan": layer.b12x_nvfp4_plan,
         "required_mode": "a16",
+        "bias": None,
     }
 
 
@@ -1091,6 +1092,7 @@ def test_native_up_middle_retains_existing_declines(services, rows, reason):
     assert state.body_calls[-1][2] == {
         "plan": layer.b12x_nvfp4_plan,
         "required_mode": "a16",
+        "bias": None,
     }
     assert not hasattr(layer, "_b12x_shared_prefill_activation_scale")
 

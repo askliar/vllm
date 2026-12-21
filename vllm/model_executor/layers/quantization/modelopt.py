@@ -86,6 +86,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.modelopt_prq import (
     PRQ_QUANT_ALGOS,
+    ROUTED_PROJECTIONS,
     prq_recipe,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
@@ -2404,11 +2405,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
+        # Only the routed projections count: a shared_experts entry under the
+        # same parent must not decide the routed experts' format.
         if prefix.endswith(".experts"):
-            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
-            for key, info in self.quantized_layers.items():
-                if key.startswith(parent_dot):
-                    return value(info)
+            parent = prefix.rsplit(".experts", 1)[0]
+            for c in self._quantized_layer_prefix_candidates(parent):
+                for p in ROUTED_PROJECTIONS:
+                    if (key := f"{c}.{p}") in self.quantized_layers:
+                        return value(self.quantized_layers[key])
 
         # 4. Parent-prefix fallback for fused projections whose config lists
         # shard names instead of vLLM's packed module name.
