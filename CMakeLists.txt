@@ -580,8 +580,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     )
 
     # Marlin is also built for 9.0, since Machete does not support all of its
-    # group sizes and shapes.
-    set(MARLIN_ARCHS 7.5 8.0+PTX)
+    # group sizes and shapes. 12.0 gives SM12x native code, so these kernels do
+    # not depend on a driver that can JIT the toolkit's PTX.
+    set(MARLIN_ARCHS 7.5 8.0+PTX 12.0)
     cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" ${MARLIN_ARCHS})
     if(MARLIN_OTHER_ARCHS)
       # Sources are generated for preselected input type pairs and schedules.
@@ -593,7 +594,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       file(GLOB MARLIN_FP16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
       optional_cuda_sources(marlin_fp16
-        ARCHS 8.0+PTX
+        ARCHS 8.0+PTX 12.0
         SRCS ${MARLIN_FP16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
@@ -601,7 +602,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       file(GLOB MARLIN_BF16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
       optional_cuda_sources(marlin_bf16
-        ARCHS 8.0+PTX 9.0+PTX
+        ARCHS 8.0+PTX 9.0+PTX 12.0
         SRCS ${MARLIN_BF16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
@@ -1236,7 +1237,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
     file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
     optional_cuda_sources(marlin_moe
-      ARCHS 8.0+PTX
+      ARCHS 8.0+PTX 12.0
       SRCS ${MARLIN_MOE_SRCS}
       EXT VLLM_MOE_EXT
       COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
