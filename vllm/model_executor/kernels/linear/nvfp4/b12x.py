@@ -34,6 +34,7 @@ from .b12x_prefill import (
 )
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
+
 @torch.library.custom_op("vllm::b12x_disagg_mm", mutates_args=())
 def _b12x_disagg_mm(
     x: torch.Tensor,
@@ -289,6 +290,10 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             getattr(layer, "b12x_nvfp4_packed_weight", None), packed
         )
         switch = self.activation_keys is not None
+        # The GB10 shared-prefill and mixed-decode owners run only on the
+        # single A16 plan. They read this field: not None means the layer
+        # switches activation mode by phase (the disaggregated path).
+        layer.b12x_nvfp4_a16_max_tokens = 0 if switch else None
         query_fields = dict(
             recipe="nvfp4",
             in_features=packed.in_features,

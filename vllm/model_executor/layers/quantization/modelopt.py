@@ -2349,7 +2349,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         *None* if the prefix is not found."""
         return self._resolve_layer_field(prefix, "quant_algo")
 
-    def _resolve_layer_field(self, prefix: str, field: str) -> Any:
+    def _resolve_layer_field(self, prefix: str, field: str, default: Any = None) -> Any:
         """Look up a `quantized_layers` field for a vLLM-side layer prefix.
 
         Tries three strategies in order:
@@ -2359,11 +2359,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
            `prefix + "."`).
 
         Returns the field's value (upper-cased if a string), or *None* if the
-        prefix is not found or its entry lacks the field.
+        prefix is not found. An entry that lacks the field gives *default*, so
+        fused shards that omit a defaulted field match shards that state it.
         """
 
         def value(info: dict[str, Any]) -> Any:
-            v = info.get(field)
+            v = info.get(field, default)
             return v.upper() if isinstance(v, str) else v
 
         def fused_value(values: set[Any]) -> Any:
