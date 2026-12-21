@@ -1552,9 +1552,10 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         self._shared_relu2_startup_binding = (weakref.ref(layer), weakref.ref(act_fn))
 
     def _bind_native_shared_up_packet(self, layer, up_proj):
-        suffix = ".layers.70.mixer.shared_experts.down_proj"
+        suffix = ".mixer.shared_experts.down_proj"
+        endpoints_only = self.prefix.endswith(".layers.21" + suffix)
         if (
-            not self.prefix.endswith(suffix)
+            not (endpoints_only or self.prefix.endswith(".layers.70" + suffix))
             or getattr(layer, "prefix", None) != self.prefix
             or getattr(up_proj, "prefix", None) != self.prefix.removesuffix("down_proj") + "up_proj"
             or self.codec != PRQ3 or self.group_size != 128
@@ -1573,6 +1574,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             or method._native_shared_relu2_kernel_hook("bind_calibrated_shared_packet") is None
         ):
             return False
+        if endpoints_only:
+            self._native_shared_up_packet_middles = ()
         self._native_shared_up_proj = weakref.ref(up_proj)
         return True
 
