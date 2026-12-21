@@ -47,6 +47,77 @@ class _Destination:
     shared_descriptor: tuple | None = None
 
 
+_L70_NATIVE_PACKET_CALLER_ROWS = (1024, 8192)
+
+
+def _l70_native_packet_shared_bank(shared, source, destination):
+    """Use the pre-existing exact native packet's prepared Down output."""
+    from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    layer = getattr(shared, "_layer", None)
+    up_proj = getattr(layer, "up_proj", None)
+    down_proj = getattr(layer, "down_proj", None)
+    method = getattr(down_proj, "quant_method", None)
+    rows = source.shape[0]
+    item = (getattr(method, "_native_shared_up_packets", None) or {}).get(rows)
+    if destination is None or item is None or not method._native_shared_up_ready:
+        return None
+    if (
+        destination.shape != (rows, 4096)
+        or destination.dtype != source.dtype
+        or destination.device != source.device
+        or not destination.is_contiguous()
+        or destination.data_ptr() % 16
+        or not is_workspace_manager_initialized()
+    ):
+        return None
+    packet, up, plan, up_prepared, down_prepared, bank, activation = item
+    down = method.runtime
+    if (
+        method._native_shared_up_proj() is not up_proj
+        or getattr(down_proj, "_prq_relu2_down_prefill", False) is not True
+        or up.plan.prepared is not up_prepared
+        or plan.prepared is not down_prepared
+        or up_prepared.closed
+        or down_prepared.closed
+        or down.prefill_relu2_roles.get((rows, "relu2_cuda_then_bf16_v1")) is not plan
+        or down.packed is not bank
+        or down.activation_scale is not activation
+        or (bank.codec, bank.in_features, bank.out_features, bank.prq_sf_domain)
+        != ("prq3", 5376, 4096, "raw_signed")
+        or bank.w2s_alpha is not None
+        or packet.rows != rows
+        or packet.down.input_transform != "relu2_cuda_then_bf16_v1"
+        or packet.down.query.output_mode != "provided"
+        or packet.down.query.workspace_form != "provided"
+    ):
+        return None
+    manager = current_workspace_manager()
+    arena = manager._current_workspaces[manager._get_workspace_id()]
+    native = b12x_prefill._A4_ARENAS.get(down.device)
+    if arena is None or native is None:
+        return None
+    protected = (
+        arena,
+        native[0],
+        up.weight.values,
+        up.weight.scale_mma,
+        up.weight.global_scale,
+        up.activation_scale,
+        bank.values,
+        bank.metadata,
+        bank.weight_scale_2,
+        activation,
+    )
+    if any(_overlap(destination, tensor) for tensor in protected):
+        return None
+    return bank
+
+
 def _destination(
     layer, source, router_logits, shared_input, input_ids, out, shared_out
 ):
@@ -301,6 +372,7 @@ def _destination(
     g128_reads = ()
     expected_shared_codec = None
     paired_premapped_8k = False
+    l70_packet = False
     if not existing:
         prefill = runtime.routed_prefill
         rows = source.shape[0]
@@ -326,6 +398,9 @@ def _destination(
             (256, 1024, 2304): ("calibrated_nmajor_i2304_unit_g_drain_v1", "prq2_g16"),
             (320, 1024, 2560): ("calibrated_nmajor_e320_i2560_unit_g_drain_v1", "prq3"),
         }.get(geometry)
+        if geometry == (256, 1024, 1536) and rows in _L70_NATIVE_PACKET_CALLER_ROWS:
+            expected = ("calibrated_row_a4_p1_dual32_raw_e256_i1536_v50", "prq3")
+            l70_packet = True
         if expected is None:
             return None
         selected_role = prefill._calibrated_role(rows, top_k)
@@ -362,6 +437,15 @@ def _destination(
             or execution.query.prq_a4_scale_domain != "raw_signed"
         ):
             return None
+        if l70_packet and (
+            execution.override.prq_row_a4_premapped
+            or execution.override.prq1_paired_atomic_w1
+            or not execution.query.prq_w2s
+            or not execution.query.prq_static_input
+            or execution.query.w4a16_scale_format != "prq1_r128"
+            or execution.query.prq_a4_scale_domain != "raw_signed"
+        ):
+            return None
         bank = prefill._view.selected_experts._impl
         g128_reads = (
             *scratch,
@@ -374,7 +458,7 @@ def _destination(
             bank.w2_alphas,
             bank.a2_gscale,
         )
-        if any(_overlap(out, tensor) for tensor in g128_reads):
+        if any(_overlap(out, tensor) for tensor in g128_reads if tensor is not None):
             return None
     shared_weight = getattr(
         getattr(getattr(shared, "_layer", None), "down_proj", None),
@@ -395,6 +479,8 @@ def _destination(
             == (4096, 5376)
         ):
             shared_weight = packed
+    if l70_packet:
+        shared_weight = _l70_native_packet_shared_bank(shared, source, shared_out)
     shared_destination = shared_out
     if (
         shared_weight is None
@@ -409,7 +495,11 @@ def _destination(
             not existing
             and getattr(shared_weight, "codec", None) != expected_shared_codec
         )
-        or any(_overlap(shared_destination, tensor) for tensor in g128_reads)
+        or any(
+            _overlap(shared_destination, tensor)
+            for tensor in g128_reads
+            if tensor is not None
+        )
         or any(
             value is not None and _overlap(shared_destination, value)
             for value in (source, router_logits, shared_input, input_ids, out)

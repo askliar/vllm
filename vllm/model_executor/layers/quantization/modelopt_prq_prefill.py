@@ -1105,6 +1105,10 @@ class PrqRoutedPrefill:
                         ((448, 1024, 2560), "calibrated_nmajor_e448_i2560_drain_v1"),
                     )
                     or (
+                        rows in (1024, 8192) and self._geometry() == (256, 1024, 1536)
+                        and selected[0][2] == "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50"
+                    )
+                    or (
                         rows == 8192
                         and self._geometry() == (256, 1024, 2048)
                         and selected[0][2]

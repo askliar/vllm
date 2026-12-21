@@ -567,3 +567,108 @@ def test_g32_middle_routed_only_ordered_sum_caller_output(
                 shared if shared_direct else None
             )
     assert outputs.routed_output(runtime, source) is None
+
+
+@pytest.mark.parametrize("rows", (1024, 2048, 4096, 8192))
+@pytest.mark.parametrize("capturing", (False, True))
+@pytest.mark.parametrize("fault", (
+    "normal", "route_alias", "bank_alias", "worker_alias", "native_alias", "closed",
+    "not_ready", "atomic", "mixed", "aux_stream", "parent_only",
+))
+def test_l70_native_packet_caller_owner(rows, capturing, fault):
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill
+    from vllm.v1.worker import workspace
+
+    source = torch.empty((rows, 1024), dtype=torch.bfloat16)
+    routed = torch.empty_like(source)
+    shared_input = torch.empty((rows, 4096), dtype=torch.bfloat16)
+    shared = torch.empty_like(shared_input)
+    logical = torch.empty((rows, 5376), dtype=torch.bfloat16)
+    logits = torch.empty((rows, 256))
+    ids = torch.empty((rows, 22), dtype=torch.int32)
+    coefficients = torch.empty_like(ids, dtype=torch.float32)
+    if fault == "route_alias":
+        ids = routed.view(torch.int32).flatten()[:ids.numel()].reshape(ids.shape)
+    scalar = torch.empty(1)
+    scratch = (torch.empty(16, dtype=torch.uint8),)
+    weights = NS(w1_fp4=scalar, w1_blockscale=scalar, w1_alphas=scalar, a1_gscale=scalar,
+                 w2_fp4=routed if fault == "bank_alias" else scalar,
+                 w2_blockscale=scalar, w2_alphas=scalar, a2_gscale=scalar)
+    view = NS(selected_experts=NS(_impl=weights))
+    key = rows, 22, "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50", id(view)
+    execution = NS(
+        prepared=NS(closed=False),
+        override=NS(prq_row_a4_premapped=False, prq1_paired_atomic_w1=fault == "atomic"),
+        query=NS(prq_w2s=True, prq_static_input=True, w4a16_scale_format="prq1_r128",
+                 prq_a4_scale_domain="raw_signed"),
+    )
+    owner = NS(state="READY", capture=nullcontext), execution, scratch
+    calls = []
+
+    def bind(actual, *, a, topk_ids, topk_weights, output, scratch, input_scales_static):
+        assert actual is execution and a is source and topk_ids is ids and topk_weights is coefficients
+        assert input_scales_static
+        calls.append(output)
+        return output
+
+    runtime = NS(hidden=1024, _scratch_current=lambda got, *, capture: got is scratch and capture,
+                 moe=NS(bind=bind, run=lambda *, binding: None))
+    prefill = runtime.routed_prefill = NS(
+        runtime=runtime, calibration=object(), _view=view, _view_checked=True,
+        _geometry=lambda: (256, 1024, 1536), _calibrated_role=lambda *_: "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50",
+        _retained_selected=lambda *_: False, _select=lambda *_: (key, None),
+        _prepare=lambda *_: owner, _executions={key: owner},
+    )
+    bank = NS(codec="prq3", in_features=5376, out_features=4096, prq_sf_domain="raw_signed",
+              w2s_alpha=None, values=scalar, metadata=scalar, weight_scale_2=scalar)
+    up_prepared, down_prepared = NS(closed=False), NS(closed=fault == "closed")
+    up_proj, plan = NS(), NS(prepared=down_prepared)
+    up = NS(plan=NS(prepared=up_prepared), activation_scale=scalar,
+            weight=NS(values=scalar, scale_mma=scalar, global_scale=scalar))
+    down = NS(device=source.device, packed=bank, activation_scale=scalar,
+              prefill_relu2_roles={(rows, "relu2_cuda_then_bf16_v1"): plan}, outputs=4096, k=5376)
+    packet = NS(rows=rows, down=NS(input_transform="relu2_cuda_then_bf16_v1",
+                                  query=NS(output_mode="provided", workspace_form="provided")))
+    match = packet, up, plan, up_prepared, down_prepared, bank, scalar
+    method = NS(runtime=down, _native_shared_up_proj=lambda: up_proj,
+                _native_shared_up_ready=fault != "not_ready", _native_shared_up_packets={rows: match})
+    shared_layer = NS(up_proj=up_proj, down_proj=NS(quant_method=method))
+    shared_layer.down_proj._prq_relu2_down_prefill = fault != "parent_only"
+    if fault == "parent_only":
+        shared_layer._prq_relu2_down_prefill = True
+    layer = NS(
+        routed_experts=NS(quant_method=NS(runtime=runtime)),
+        moe_config=NS(experts_per_token=22, moe_parallel_config=NS(
+            tp_size=1, pcp_size=1, dp_size=1, ep_size=1, sp_size=1)),
+        shared_experts=NS(
+            on_main_stream=fault != "aux_stream", enable_dbo=False,
+            _layer=shared_layer),
+        do_naive_dispatch_combine=False,
+    )
+    manager = NS(_get_workspace_id=lambda: 0,
+                 _current_workspaces=[shared if fault == "worker_alias" else scalar])
+    arena = shared if fault == "native_alias" else scalar
+
+    module = outputs._l70_native_packet_shared_bank.__module__
+    assert module == outputs.__name__
+    with (
+        patch.object(policy, "pure_prefill_proven", lambda actual: actual == rows and fault != "mixed"),
+        patch.object(torch.cuda, "is_current_stream_capturing", lambda: capturing),
+        patch.object(workspace, "is_workspace_manager_initialized", lambda: True),
+        patch.object(workspace, "current_workspace_manager", lambda: manager),
+        patch.object(b12x_prefill, "_A4_ARENAS", {source.device: [arena, False]}),
+    ):
+        with outputs.caller_outputs(layer, source, logits, shared_input, None, routed, shared):
+            result = policy.PrqRoutedPrefill.__call__(prefill, source, coefficients, ids)
+            actual_shared = outputs.shared_output(bank, logical)
+        if fault == "mixed":
+            assert result is None and not calls
+        else:
+            assert calls.pop() is result
+        selected = rows in outputs._L70_NATIVE_PACKET_CALLER_ROWS
+        assert (result is routed) is (selected and fault not in (
+            "atomic", "bank_alias", "route_alias", "mixed", "aux_stream"))
+        assert (actual_shared is shared) is (selected and fault in ("normal", "route_alias"))
+    assert not calls and outputs.routed_output(runtime, source) is None

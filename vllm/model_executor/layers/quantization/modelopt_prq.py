@@ -1576,12 +1576,15 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         self._native_shared_up_proj = weakref.ref(up_proj)
         return True
 
+    _native_shared_up_packet_middles = (2048, 4096)
+
     def _warm_native_shared_up_packet(self, rows, transform, *, refresh):
         bridge = getattr(self, "_native_shared_up_proj", None)
         up_proj = bridge() if bridge is not None else None
         down = self.runtime
         if (
-            up_proj is None or rows not in (1024, 8192) or transform != "relu2_cuda_then_bf16_v1"
+            up_proj is None or rows not in (1024, *self._native_shared_up_packet_middles, 8192)
+            or transform != "relu2_cuda_then_bf16_v1"
             or getattr(up_proj, "b12x_native_shared_prefill_a4", False) is not True
             or not down.shared_prefill_capture or down.packed.codec != "prq3"
             or down.packed.prq_sf_domain != "raw_signed" or down.packed.w2s_alpha is not None
@@ -1590,13 +1593,13 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         from flashinfer.experimental.bolt.gemm.blockscaled import _preparation
         from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill as native
 
-        key = (rows, transform)
+        middle = rows in self._native_shared_up_packet_middles
         source = torch.zeros((rows, 4096), dtype=torch.bfloat16, device=down.device)
         api = get_b12x_blockscaled()
         owner = native.shared_prefill_owner(up_proj, source, api, warmup=True)
         if owner is None or owner.activation_scale is None:
             return
-        plan = down.prefill_relu2_roles[key]
+        plan = down.plans[False] if middle else down.prefill_relu2_roles[(rows, transform)]
         packets = getattr(self, "_native_shared_up_packets", None)
         if refresh:
             selected = None if packets is None else packets.get(rows)
@@ -1614,7 +1617,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         if factory is None:
             return
         # Warm the actual ordinary Up so it owns the same resident A4 arena as
-        # stock. The transformed Down already warmed before selecting this pair.
+        # stock. The original Down already warmed before selecting this pair.
         owner.run(source, api)
         packet = factory(owner.plan, plan, rows)
         if packet is not None:
@@ -1637,6 +1640,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         packet, up, down_plan, up_prepared, down_prepared, down_bank, down_ag = selected
         down = self.runtime
         transform = "relu2_cuda_then_bf16_v1"
+        down_transform = None if rows in self._native_shared_up_packet_middles else transform
+        current_plan = down.plans[False] if down_transform is None else down.prefill_relu2_roles.get((rows, down_transform))
         if (
             not getattr(self, "_native_shared_up_ready", False)
             or self._native_shared_up_proj() is not up_proj
@@ -1647,7 +1652,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             or not x.is_contiguous() or x.data_ptr() % 16 or not is_workspace_manager_initialized()
             or not pure_prefill_proven(rows) or _on_shared_experts_stream() or not down._relu2_stream_ok()
             or self._shared_relu2_transform(act_fn) != transform
-            or down.prefill_relu2_roles.get((rows, transform)) is not down_plan
+            or current_plan is not down_plan
             or down.packed is not down_bank or down.activation_scale is not down_ag
             or up.plan.prepared is not up_prepared or up_prepared.closed
             or down_plan.prepared is not down_prepared or down_prepared.closed
@@ -1664,7 +1669,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             if key not in _RESIDENT_PROGRAMS or not down._prefill_capture_selected(rows):
                 return None
         up_work = native._a4_arena(down.device, up.required)[:packet.up.required_workspace]
-        down_work = down._prefill_capture_workspace(rows, transform=transform)[:packet.down.required_workspace]
+        down_work = down._prefill_capture_workspace(rows, transform=down_transform)[:packet.down.required_workspace]
         logical = x.new_empty((rows, 5376))
         out = prq_caller_outputs.shared_output(down_bank, logical)
         if out is None:
@@ -1936,6 +1941,15 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         if getattr(self, "_native_shared_up_proj", None) is not None:
             for rows in widths:
                 self._warm_native_shared_up_packet(rows, transform, refresh=refresh)
+            if (
+                transform == "relu2_cuda_then_bf16_v1"
+                and runtime.shared_prefill_capture
+                and runtime.capacity == 8192
+            ):
+                for rows in self._native_shared_up_packet_middles:
+                    source = torch.zeros((rows, runtime.k), dtype=torch.bfloat16, device=runtime.device)
+                    runtime._run(source, None, False)
+                    self._warm_native_shared_up_packet(rows, transform, refresh=refresh)
         if refresh:
             after = tuple(
                 runtime._prefill_capture_state(runtime.prefill_relu2_roles[(m, transform)])
