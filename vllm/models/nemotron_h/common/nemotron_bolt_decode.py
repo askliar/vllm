@@ -42,7 +42,7 @@ def _mixed_decode_moe(hidden_states: torch.Tensor, layer_name: str) -> torch.Ten
 
     layer = get_forward_context().no_compile_layers[layer_name]
     output = layer._mixed_bolt_decode(layer, hidden_states)
-    if output is None and layer._b12x_prompt_a16:
+    if output is None and getattr(layer, "_b12x_prompt_a16", False):
         output = layer._mixed_bolt_decode.run_prompt_a16(layer, hidden_states)
     return layer.mixer(hidden_states) if output is None else output
 
