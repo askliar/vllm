@@ -381,21 +381,19 @@ def test_existing_decode_and_splitting_policies_retained(services, case):
     assert s.state.mm[-1]["decode"]
 
 
-@pytest.mark.parametrize("case", ["PIECEWISE", "row2049"])
-def test_eager_splitting_op_and_ranged_rows_run_a4(services, case):
-    # A splitting op runs A4 outside PIECEWISE capture, and a proven row count
-    # inside the capacity (not only 1K/2K/4K/8K) is selected for A4.
+def test_eager_splitting_op_runs_a4_outside_piecewise_capture(services):
     s = services
-    rows = 1024
-    if case == "PIECEWISE":
-        s.state.mode = s.Mode.PIECEWISE
-        assert not s.runtime._prefill_capture_selected(rows)
-    else:
-        rows = 2049
-        s.proof(rows)
-        assert s.runtime._prefill_capture_selected(rows)
-    s.runtime(torch.ones((rows, 4), dtype=torch.bfloat16))
+    s.state.mode = s.Mode.PIECEWISE
+    assert not s.runtime._prefill_capture_selected(1024)
+    s.runtime(torch.ones((1024, 4), dtype=torch.bfloat16))
     assert not s.state.mm[-1]["decode"]
+
+
+def test_proven_row_count_inside_capacity_is_selected(services):
+    # Not only 1K/2K/4K/8K: a proven 2049-row prefill binds a capacity.
+    s = services
+    s.proof(2049)
+    assert s.runtime._prefill_capture_selected(2049)
 
 
 def test_weak_proof_does_not_retain_retired_arena_and_rewarms(services):

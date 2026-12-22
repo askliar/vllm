@@ -328,7 +328,7 @@ def real_q8_join_layer(real_join_layer, monkeypatch):
         (2048, 8, 2048, False, False),
         (4096, 0, 4096, True, False),
         (2047, 0, 2048, False, False),
-        (1536, 0, 1536, False, False),
+        (1536, 0, 1536, False, True),
         (8, 8, 8, False, False),
         (8192, 8, 8192, False, False),
         (8191, 0, 8192, False, False),

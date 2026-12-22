@@ -656,7 +656,8 @@ def test_native_shared_a4_startup_warm_then_capture_has_no_prepare(services):
     del layer.b12x_native_shared_prefill_a4
     state.proof = False
     support.warm_shared_prefill(layer, api, 8192)
-    assert len(state.sessions) == 4 and not state.phase_rows
+    # Four exact owners plus the Up 8K live-capacity owner.
+    assert len(state.sessions) == 5 and not state.phase_rows
     assert all(
         o.plan.query.activation_mode == "quantized"
         for o in layer._b12x_shared_prefill_owners.values()
@@ -667,7 +668,7 @@ def test_native_shared_a4_startup_warm_then_capture_has_no_prepare(services):
         source = torch.empty((rows, 4096), dtype=torch.bfloat16)
         owner = support.shared_prefill_owner(layer, source, api)
         owner.run(source, api)
-    assert len(state.sessions) == 4
+    assert len(state.sessions) == 5
 
 
 def test_native_shared_a4_multiplier_mutation_declines_before_body(services):
@@ -686,7 +687,7 @@ def test_native_shared_a4_default_preserves_unqualified_a16(services, reason):
     state, api, _, _ = services
     layer, source = layer_source(
         services,
-        rows=4095 if reason == "rows" else 8192,
+        rows=8193 if reason == "rows" else 8192,
         n=4096 if reason == "shape" else 5376,
     )
     del layer.b12x_native_shared_prefill_a4
@@ -789,8 +790,11 @@ def test_native_down_exact_m_warmup_separates_rows_and_reuses_in_capture(service
     state.proof = False
     support.warm_shared_prefill(layer, api, 8192)
     owners = layer._b12x_shared_prefill_owners
-    assert sorted(q.expected_m for q in owners) == [1024, 2048, 4096, 8192]
-    assert len(state.sessions) == 4 and not state.phase_rows
+    # Exact-M owners plus one live-capacity owner per row.
+    exact = sorted(q.expected_m for q in owners if q.expected_m is not None)
+    live = sorted(q.num_tokens for q in owners if q.expected_m is None)
+    assert exact == live == [1024, 2048, 4096, 8192]
+    assert len(state.sessions) == 8 and not state.phase_rows
     state.proof = True
     state.capturing = True
     for rows in (1024, 2048, 4096, 8192):
@@ -798,7 +802,7 @@ def test_native_down_exact_m_warmup_separates_rows_and_reuses_in_capture(service
         owner = support.shared_prefill_owner(layer, source, api)
         assert owner.plan.query.expected_m == rows
         owner.run(source, api)
-    assert len(state.sessions) == 4
+    assert len(state.sessions) == 8
     support.close_shared_prefill(layer)
 
 
@@ -1052,9 +1056,11 @@ def test_native_up_declared_middle_startup_is_capacity_limited(services, capacit
     state.proof = False
     support.warm_shared_prefill(layer, api, capacity)
     expected = [m for m in (1024, 2048, 4096, 8192) if m <= capacity]
+    # Up 8K adds a live-capacity owner; 1K/2K/4K live queries are the exact ones.
+    owned = expected + [8192] * (capacity >= 8192)
     owners = getattr(layer, "_b12x_shared_prefill_owners", {})
-    assert sorted(o.plan.query.num_tokens for o in owners.values()) == expected
-    assert len(state.sessions) == len(expected) and not state.phase_rows
+    assert sorted(o.plan.query.num_tokens for o in owners.values()) == owned
+    assert len(state.sessions) == len(owned) and not state.phase_rows
     if not expected:
         assert not support._A4_ARENAS
         return
@@ -1067,7 +1073,7 @@ def test_native_up_declared_middle_startup_is_capacity_limited(services, capacit
         owner = support.shared_prefill_owner(layer, source, api)
         owner.run(source, api)
         assert state.body_calls[-1][2]["workspace"] is arena
-    assert len(state.sessions) == len(expected)
+    assert len(state.sessions) == len(owned)
     support.close_shared_prefill(layer)
     assert all(s.closed == 1 for s in state.sessions)
 

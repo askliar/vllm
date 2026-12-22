@@ -675,7 +675,8 @@ def test_l70_native_packet_caller_owner(rows, capturing, fault):
         else:
             assert calls.pop() is result
         selected = rows in outputs._L70_NATIVE_PACKET_CALLER_ROWS
-        assert (result is routed) is (selected and fault not in (
+        # The paired raw role also gives 2048/4096 rows the routed destination.
+        assert (result is routed) is (fault not in (
             "atomic", "bank_alias", "route_alias", "mixed", "aux_stream"))
         assert (actual_shared is shared) is (selected and fault in ("normal", "route_alias"))
     assert not calls and outputs.routed_output(runtime, source) is None
