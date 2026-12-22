@@ -492,6 +492,33 @@ def test_paired_atomic_w1_preserves_device_decline(monkeypatch):
     assert owner._calibrated_role(1024, 22) is None
 
 
+def test_live_range_row_owner_does_not_depend_on_an_earlier_view_check(monkeypatch):
+    # The warm-up compile pass can be the first caller. It must select the same
+    # ROW owner as the later no-compilation rebind, which finds the view set.
+    owner = prefill.PrqRoutedPrefill.__new__(prefill.PrqRoutedPrefill)
+    owner.calibration = object()
+    owner.retained_g32_family = None
+    owner.runtime = NS(device=torch.device("cpu"), calibrated_retained_g16=False)
+    owner._identity = None
+    owner._view = None
+    row_view = NS(role_kind="row_a4_generic")
+
+    def view():
+        owner._view = row_view
+        return row_view
+
+    owner.view = view
+    owner._nmajor_geometry = lambda: False
+    owner._geometry = lambda: (256, 1024, 2048)
+    owner.row_format = lambda: "p1_dual32_premapped_fullk"
+    monkeypatch.setattr(prefill, "ordinary_prefill_device", lambda device: True)
+    first = owner._select_live_range(8191, 22)
+    again = owner._select_live_range(8191, 22)
+    assert first is not None and again is not None
+    key = (8192, 22, "calibrated_row_paired_live", id(row_view))
+    assert first[0] == again[0] == key
+
+
 @pytest.mark.parametrize("inter", (1280, 2048))
 def test_paired_atomic_w1_actual_loader_bank_constraints(monkeypatch, inter):
     import vllm.model_executor.layers.quantization.modelopt_prq_bolt as bolt

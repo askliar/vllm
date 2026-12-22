@@ -1254,14 +1254,14 @@ class PrqRoutedPrefill:
             or not ordinary_prefill_device(self.runtime.device)
         ):
             return None
-        # Only N-major banks get a live-range owner. The P1 dual32 ROW owner is
-        # off: on the trained bank its warm-up prepare meets an unplanned CuTe
-        # program, so those rows keep their exact-row and fallback paths.
-        nmajor = self._nmajor_geometry()
-        if not nmajor:
-            return None
+        # Check the view first: _is_row() reads it, and the compile pass must
+        # select the same ROW owner that the no-compilation rebind selects.
         view = self.view()
         if view is None:
+            return None
+        nmajor = self._nmajor_geometry()
+        row_format = self.row_format() if self._is_row() else None
+        if not nmajor and not (row_format and row_format.startswith("p1_dual32_")):
             return None
 
         from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
@@ -1272,23 +1272,27 @@ class PrqRoutedPrefill:
         )
 
         experts, hidden, intermediate = self._geometry()
-        capacity = next(
-            (
-                cap
-                for cap in _PUBLIC_ROWS
-                if calibrated_nonfused_live_policy(
-                    rows,
-                    cap,
-                    experts=experts,
-                    hidden=hidden,
-                    intermediate=intermediate,
-                    top_k=top_k,
-                )
-                is not None
-            ),
-            None,
-        )
-        role = "calibrated_nmajor_nonfused_live"
+        if nmajor:
+            capacity = next(
+                (
+                    cap
+                    for cap in _PUBLIC_ROWS
+                    if calibrated_nonfused_live_policy(
+                        rows,
+                        cap,
+                        experts=experts,
+                        hidden=hidden,
+                        intermediate=intermediate,
+                        top_k=top_k,
+                    )
+                    is not None
+                ),
+                None,
+            )
+            role = "calibrated_nmajor_nonfused_live"
+        else:
+            capacity = next((cap for cap in _PUBLIC_ROWS if rows <= cap), None)
+            role = "calibrated_row_paired_live"
         if capacity is None:
             return None
 
@@ -1303,7 +1307,7 @@ class PrqRoutedPrefill:
                 device_identity=self._identity,
                 fused_large=False,
             )
-            if (
+            if nmajor and (
                 not plan.override.prq2_prefill_calibrated_nonfused
                 or plan.override.prq2_prefill_calibrated_fused
                 or plan.query.num_tokens != capacity
