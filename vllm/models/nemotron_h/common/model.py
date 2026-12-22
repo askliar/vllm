@@ -67,6 +67,9 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    ordinary_moe_admitted,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -466,6 +469,7 @@ class NemotronHMoEDecoderLayer(nn.Module):
         self._mixed_bolt_decode = None
         self._b12x_mixed_prefix_dispatch = None
         self._b12x_mixed_prefix_graphs = {}
+        self._b12x_ordinary_moe_raw = False
         # Opt-in: replay the warmed decode recipe for proven short prompt rows
         # in eager steps without speculative decoding.
         self._b12x_prompt_a16 = os.getenv("VLLM_B12X_BOLT_PROMPT_A16") == "1"
@@ -507,6 +511,9 @@ class NemotronHMoEDecoderLayer(nn.Module):
 
         config = get_current_vllm_config_or_none()
         self._mixed_bolt_decode = create_mixed_decode_dispatch(self, config)
+        self._b12x_ordinary_moe_raw = config is not None and ordinary_moe_admitted(
+            config
+        )
         prefix = self._mixed_bolt_decode
         if prefix is None and self._b12x_calibrated_norm_module is None:
             prefix = create_mixed_decode_dispatch(self, config, ordinary_piecewise=True)

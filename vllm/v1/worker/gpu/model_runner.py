@@ -65,6 +65,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
 )
 from vllm.model_executor.layers.quantization.utils.phase_split import (
+    ordinary_moe_admitted,
     ordinary_moe_requires_raw_step,
     runner_host_partition,
 )
@@ -2367,11 +2368,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 prefill_only=batch_desc.prefill_only,
             )
 
-            # #74778 decides the phase (prefill_only) with speculative decoding;
-            # without it, the partition also proves mixed steps' row spans.
+            # #74778 decides the phase (prefill_only); the opt-in raw MoE step
+            # also needs the row spans of mixed steps.
             phase_partition = None
             if not (dummy_run or is_profile) and (
-                batch_desc.prefill_only or self.speculative_config is None
+                batch_desc.prefill_only
+                or (input_batch.has_prefill and ordinary_moe_admitted(self.vllm_config))
             ):
                 phase_partition = runner_host_partition(
                     self,

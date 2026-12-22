@@ -521,10 +521,20 @@ def preparing_mixed_decode_rows(rows: int, query: int) -> bool:
     return _preparing_mixed_decode_rows.get() == (rows, query)
 
 
-def ordinary_moe_requires_raw_step(config, proof, runtime_mode) -> bool:
-    """Use the existing raw-model path only for a verified special step."""
+def ordinary_moe_admitted(config) -> bool:
+    """The opt-in raw MoE step: no speculative decoding and an explicit flag."""
     import os
 
+    return (
+        config.speculative_config is None
+        and config.model_config is not None
+        and config.model_config.hf_text_config.model_type == "nemotron_h_puzzle"
+        and os.getenv("VLLM_B12X_BOLT_MIXED_DECODE") == "1"
+    )
+
+
+def ordinary_moe_requires_raw_step(config, proof, runtime_mode) -> bool:
+    """Use the existing raw-model path only for a verified special step."""
     from vllm.config import CUDAGraphMode
 
     if (
@@ -533,9 +543,7 @@ def ordinary_moe_requires_raw_step(config, proof, runtime_mode) -> bool:
         or (runtime_mode == CUDAGraphMode.NONE and proof.padding_rows)
         or not proof.ordinary_moe_spans
         or not 0 < proof.logical_rows <= proof.physical_rows <= 8192
-        or config.speculative_config is not None
-        or config.model_config.hf_text_config.model_type != "nemotron_h_puzzle"
-        or os.getenv("VLLM_B12X_BOLT_MIXED_DECODE") != "1"
+        or not ordinary_moe_admitted(config)
     ):
         return False
     compilation = config.compilation_config

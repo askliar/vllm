@@ -56,7 +56,9 @@ def _moe_config(tp_size=1, tp_rank=0):
 def _forward_context(monkeypatch, mode, metadata):
     import vllm.forward_context as fc
 
-    context = SimpleNamespace(cudagraph_runtime_mode=mode, attn_metadata=metadata)
+    context = SimpleNamespace(
+        cudagraph_runtime_mode=mode, attn_metadata=metadata, host_token_partition=None
+    )
     monkeypatch.setattr(fc, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(fc, "get_forward_context", lambda: context)
 
@@ -314,7 +316,7 @@ def test_prq_guards_graph_modes_and_reload(b12x_stub, monkeypatch):
     rt = object.__new__(prq.PrqLinearRuntime)
     rt.k, rt.outputs, rt.capacity, rt.decode_capacity = 4, 2, 256, 32
     rt.decode_query, rt.graph_sizes, rt.warmed = 1, frozenset((1, 256)), {1, 256}
-    rt.shared_prefill_capture = False
+    rt.shared_prefill_capture = rt.ordinary_short_a16_shared = False
     seen = []
     rt._run = lambda x, bias, decode, out, **kw: seen.append((x.shape[0], decode))
     rt(torch.zeros(96, 4, dtype=torch.bfloat16))

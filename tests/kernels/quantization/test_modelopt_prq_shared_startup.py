@@ -93,6 +93,8 @@ def protocol(monkeypatch):
             "_prefill_capture_state",
             "warm_identity_prefill",
             "validate_identity_prefill",
+            "warm_ordinary_short_a16",
+            "validate_ordinary_short_a16",
         )
     ]
     execute([runtime], env)
@@ -134,6 +136,7 @@ def protocol(monkeypatch):
         method.runtime = NS(
             prefill_relu2=True,
             shared_prefill_capture=False,
+            ordinary_short_a16_shared=False,
             packed=NS(codec="prq3"),
             k=5376,
             outputs=4096,
@@ -147,7 +150,12 @@ def protocol(monkeypatch):
             _prefill_capture_state=state,
             _prefill_tensor_signature=env["PrqLinearRuntime"]._prefill_tensor_signature,
         )
-        for name in ("warm_identity_prefill", "validate_identity_prefill"):
+        for name in (
+            "warm_identity_prefill",
+            "validate_identity_prefill",
+            "warm_ordinary_short_a16",
+            "validate_ordinary_short_a16",
+        ):
             real = getattr(env["PrqLinearRuntime"], name)
             setattr(method.runtime, name, real.__get__(method.runtime))
         method.bind_shared_relu2_activation(layer, act)

@@ -192,7 +192,8 @@ def services(monkeypatch):
         plan,
         "_prepared",
         _Prepared(
-            state=None,
+            # No identity capacity: unwarmed capture rows keep their rejection.
+            state=NS(resolve_rows=lambda rows: NS(query=None), capacity=None),
             selection=None,
             programs=c.prepared.programs,
             retained=None,
@@ -212,6 +213,7 @@ def services(monkeypatch):
         "_pieces": lambda a, b, c: (slice(a, b),),
     }
     env["HostTokenPartition"] = phase["HostTokenPartition"]
+    env["active_mixed_moe_rows"] = lambda rows: None
     execute([definition(PREFILL, "pure_prefill_proven")], env)
     execute([definition(SOURCE, "PrqLinearRuntime")], env)
     Runtime = env["PrqLinearRuntime"]
@@ -225,6 +227,7 @@ def services(monkeypatch):
     runtime.warmed = set()
     runtime.decode_query = 1
     runtime.shared_prefill_capture = True
+    runtime.ordinary_short_a16_shared = False
     runtime.prefill_a16 = False
     runtime._prefill_capture_warmed = {}
     runtime.workspace_bytes = {False: 512, True: 128}

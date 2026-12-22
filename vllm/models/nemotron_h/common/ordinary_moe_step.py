@@ -259,7 +259,7 @@ def _copy(dst, tensor):
 
 
 def raw_step(layer, hidden, residual):
-    if not is_forward_context_available():
+    if not layer._b12x_ordinary_moe_raw or not is_forward_context_available():
         return None
     context = get_forward_context()
     mode = context.cudagraph_runtime_mode
