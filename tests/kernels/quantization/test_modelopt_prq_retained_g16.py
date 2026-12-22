@@ -96,6 +96,7 @@ def policy_services(monkeypatch):
     runtime.hidden = 1024
     runtime.device = torch.device("cpu")
     runtime.calibrated_retained_g16 = True
+    runtime.decode_capacity = 0  # no short pure-A16 tails in these owners
     runtime._scratch_current = lambda scratch, **kw: scratch is state.current
     inputs = (torch.ones(1), torch.ones(1))
     role = env["PrqRoutedPrefill"](

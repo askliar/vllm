@@ -67,6 +67,7 @@ def protocol(monkeypatch):
         "bind_shared_relu2_activation",
         "_shared_relu2_transform",
         "_warm_shared_relu2_startup",
+        "_has_shared_relu2_startup",
         "_prepare_calibrated_shared_up",
         "_validate_shared_relu2_startup",
         "get_b12x_warmup_unit",
@@ -77,7 +78,7 @@ def protocol(monkeypatch):
     cls.body = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names
     ]
-    assert len(cls.body) == 6
+    assert len(cls.body) == 7
     execute([cls], env)
     runtime = definition(SOURCE, "PrqLinearRuntime")
     runtime.bases = []
@@ -86,7 +87,13 @@ def protocol(monkeypatch):
         n
         for n in runtime.body
         if isinstance(n, ast.FunctionDef)
-        and n.name in ("_prefill_tensor_signature", "_prefill_capture_state")
+        and n.name
+        in (
+            "_prefill_tensor_signature",
+            "_prefill_capture_state",
+            "warm_identity_prefill",
+            "validate_identity_prefill",
+        )
     ]
     execute([runtime], env)
 
@@ -140,6 +147,9 @@ def protocol(monkeypatch):
             _prefill_capture_state=state,
             _prefill_tensor_signature=env["PrqLinearRuntime"]._prefill_tensor_signature,
         )
+        for name in ("warm_identity_prefill", "validate_identity_prefill"):
+            real = getattr(env["PrqLinearRuntime"], name)
+            setattr(method.runtime, name, real.__get__(method.runtime))
         method.bind_shared_relu2_activation(layer, act)
         layer.b12x_warmup_provider = method
         return method, layer, act, events, live

@@ -15,7 +15,7 @@ RECIPE = "g32_local_h_fp32_unordered_v1"
 def role(monkeypatch):
     owner = prefill.PrqRoutedPrefill.__new__(prefill.PrqRoutedPrefill)
     owner.retained_g32_family = (320, 2048, 32)
-    owner.runtime = NS(device=torch.device("cpu"))
+    owner.runtime = NS(device=torch.device("cpu"), decode_capacity=0)
     monkeypatch.setattr(prefill, "ordinary_prefill_device", lambda device: True)
     monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
     return owner

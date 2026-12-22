@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real scoped/output methods with explicit CPU leaf execution services."""
 
+from functools import partial
 from types import SimpleNamespace as NS
 
 import pytest
@@ -324,6 +325,9 @@ def test_premapped_prq1_direct_caller_destinations(
         _executions={key: entry},
     )
     runtime.routed_prefill = prefill
+    prefill._run_selected_slice = partial(
+        policy.PrqRoutedPrefill._run_selected_slice, prefill
+    )
     packed = NS(codec=shared_codec, in_features=5376, out_features=4096)
     dense = NS(packed=packed, outputs=4096, k=5376)
     if shared_codec is None:
@@ -620,6 +624,9 @@ def test_l70_native_packet_caller_owner(rows, capturing, fault):
         _geometry=lambda: (256, 1024, 1536), _calibrated_role=lambda *_: "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50",
         _retained_selected=lambda *_: False, _select=lambda *_: (key, None),
         _prepare=lambda *_: owner, _executions={key: owner},
+    )
+    prefill._run_selected_slice = partial(
+        policy.PrqRoutedPrefill._run_selected_slice, prefill
     )
     bank = NS(codec="prq3", in_features=5376, out_features=4096, prq_sf_domain="raw_signed",
               w2s_alpha=None, values=scalar, metadata=scalar, weight_scale_2=scalar)

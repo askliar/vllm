@@ -18,12 +18,14 @@ def factory(monkeypatch):
             device=torch.device("cpu"),
             staged_n_major_g32=True,
             hidden=1024,
+            decode_capacity=0,
             experts=NS(
                 plan=NS(geometry=NS(num_experts=family[0], intermediate_size=family[1]))
             ),
         )
         role = prefill.PrqRoutedPrefill.__new__(prefill.PrqRoutedPrefill)
         role.runtime = runtime
+        role.calibration = None
         role.retained_g32_family = None
         role.retained_g32_middle_rows = ()
         role._retained_executions = {}
