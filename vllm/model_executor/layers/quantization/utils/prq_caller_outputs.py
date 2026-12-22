@@ -173,6 +173,72 @@ def _paired_native_shared_bank(shared, source, destination):
             return weight
     return None
 
+def _calibrated_prq_packet_shared_bank(shared, source, destination):
+    """Join the actual warmed PRQ pair and its caller-provided Down output."""
+    from vllm.v1.worker.workspace import current_workspace_manager, is_workspace_manager_initialized
+
+    if (
+        destination is None or source is None or tuple(source.shape) != (8192, 4096)
+        or source.dtype != torch.bfloat16 or not source.is_contiguous() or source.data_ptr() % 16
+        or not is_workspace_manager_initialized()
+    ):
+        return None
+    layer = getattr(shared, "_layer", None)
+    up_proj, down_proj = (getattr(layer, name, None) for name in ("up_proj", "down_proj"))
+    method = getattr(down_proj, "quant_method", None)
+    packet = (getattr(method, "_calibrated_shared_packets", None) or {}).get(8192)
+    if packet is None or getattr(method, "_native_shared_up_packets", None):
+        return None
+    up_bound = getattr(method, "_shared_packet_up_proj", None)
+    activation = getattr(method, "_shared_relu2_startup_binding", None)
+    if up_bound is None or up_bound() is not up_proj or activation is None or activation[0]() is not down_proj:
+        return None
+    if activation[1]() is None or getattr(down_proj, "_prq_relu2_down_prefill", False) is not True:
+        return None
+    pair, up_plan, down_plan, up_bank, down_bank, up_scale, down_scale = packet
+    up = getattr(getattr(up_proj, "quant_method", None), "runtime", None)
+    down = getattr(method, "runtime", None)
+    if up is None or down is None:
+        return None
+    transform = "relu2_cuda_then_bf16_v1"
+    if (
+        source.device != up.device or up.device != down.device or pair.rows != 8192
+        or up.plans.get(False) is not up_plan
+        or down.prefill_relu2_roles.get((8192, transform)) is not down_plan
+        or up.packed is not up_bank or down.packed is not down_bank
+        or up.activation_scale is not up_scale or down.activation_scale is not down_scale
+        or up_bank.codec != "prq3" or down_bank.codec not in ("prq3", "prq3_g16")
+        or getattr(up_proj, "bias", None) is not None or getattr(down_proj, "bias", None) is not None
+        or not up._prefill_capture_selected(8192) or not down._prefill_capture_selected(8192)
+    ):
+        return None
+    for plan, prepared, recipe, k, n, expected_transform in (
+        (up_plan, pair.up, up_bank.codec, 4096, 5376, "identity"),
+        (down_plan, pair.down, down_bank.codec, 5376, 4096, transform),
+    ):
+        if plan.prepared is None or plan.prepared.closed or plan.prepared.state.resolve_rows(8192) is not prepared:
+            return None
+        query = prepared.query
+        if (
+            (query.in_features, query.padded_in_features, query.out_features) != (k, k, n)
+            or query.recipe != recipe or query.num_tokens != 8192 or query.expected_m not in (None, 8192)
+            or query.activation_mode != "quantized" or query.output_mode != "provided" or query.workspace_form != "provided"
+            or query.global_scale_kind != "multiplier" or not query.activation_scale_available
+            or prepared.input_transform != expected_transform or prepared.prq_sf_domain != "raw_signed"
+            or prepared.dense.lowering.sm_count != 48
+        ):
+            return None
+    manager = current_workspace_manager()
+    arena = manager._current_workspaces[manager._get_workspace_id()]
+    if arena is None:
+        return None
+    protected = (arena, source, up_bank.values, up_bank.metadata, up_bank.weight_scale_2, up_scale,
+                 down_bank.values, down_bank.metadata, down_bank.weight_scale_2, down_scale)
+    if any(_overlap(destination, tensor) for tensor in protected if tensor is not None):
+        return None
+    return down_bank
+
+
 def _destination(
     layer, source, router_logits, shared_input, input_ids, out, shared_out
 ):
@@ -592,6 +658,15 @@ def _destination(
                 if packet.down.query.activation_mode == "quantized":
                     shared_weight = packet_bank
                     expected_shared_codec = "prq3"
+    elif (
+        not existing
+        and rows == 8192
+        and geometry in ((256, 1024, 2048), (256, 1024, 2304))
+        and getattr(shared_weight, "codec", None) != expected_shared_codec
+    ):
+        packet_bank = _calibrated_prq_packet_shared_bank(shared, shared_input, shared_out)
+        if packet_bank is not None:
+            shared_weight, expected_shared_codec = packet_bank, packet_bank.codec
     shared_destination = shared_out
     if (
         shared_weight is None

@@ -694,3 +694,88 @@ def test_l70_native_packet_caller_owner(rows, capturing, fault):
                 assert outputs.routed_output(runtime, source) is routed
                 assert outputs.shared_output(bank, logical) is None
     assert not calls and outputs.routed_output(runtime, source) is None
+
+
+@pytest.mark.parametrize(
+    ("intermediate", "codec", "legacy_match"),
+    [(2048, "prq3", True), (2048, "prq3_g16", False), (2304, "prq3", False)],
+)
+def test_calibrated_prq_packet_shared_destination(call, monkeypatch, intermediate, codec, legacy_match):
+    from vllm.v1.worker import workspace
+
+    rows = 8192
+    x = torch.empty((rows, 1024), dtype=torch.bfloat16)
+    routed, logits = torch.empty_like(x), torch.empty((rows, 256))
+    source = torch.empty((rows, 4096), dtype=torch.bfloat16)
+    destination = torch.empty_like(source)
+    logical = torch.empty((rows, 5376), dtype=torch.bfloat16)
+    scalar = torch.empty(1)
+    arena = torch.empty(16, dtype=torch.uint8)
+    transform = "relu2_cuda_then_bf16_v1"
+    runtime = call.runtime
+    call.runner.moe_config.experts_per_token = 22
+    runtime.calibrated_retained_g16 = False
+    runtime._scratch_current = lambda scratch, capture: capture
+    weights = NS(**dict.fromkeys(
+        ("w1_fp4", "w1_blockscale", "w1_alphas", "a1_gscale", "w2_fp4", "w2_blockscale", "w2_alphas", "a2_gscale"),
+        scalar,
+    ))
+    view = NS(selected_experts=NS(_impl=weights))
+    suffix = "i2048" if intermediate == 2048 else "i2304"
+    role = f"calibrated_nmajor_{suffix}_unit_g_drain_v1"
+    runtime.routed_prefill = NS(
+        _view_checked=True, _view=view, calibration=object(),
+        _geometry=lambda: (256, 1024, intermediate), _calibrated_role=lambda *_: role,
+        _executions={(rows, 22, role, id(view)): (NS(state="READY"), NS(prepared=NS(closed=False)), (arena,))},
+    )
+
+    def projection(recipe, k, n, input_transform):
+        bank = NS(codec=recipe, in_features=k, out_features=n, values=scalar, metadata=scalar, weight_scale_2=scalar)
+        query = NS(recipe=recipe, in_features=k, padded_in_features=k, out_features=n, num_tokens=rows, expected_m=None,
+                   activation_mode="quantized", output_mode="provided", workspace_form="provided",
+                   global_scale_kind="multiplier", activation_scale_available=True)
+        child = NS(query=query, input_transform=input_transform, prq_sf_domain="raw_signed", dense=NS(lowering=NS(sm_count=48)))
+        plan = NS(prepared=NS(closed=False, state=NS(resolve_rows=lambda _: child)))
+        owner = NS(device=source.device, k=k, outputs=n, packed=bank, activation_scale=scalar,
+                   plans={False: plan}, prefill_relu2_roles={(rows, transform): plan},
+                   _prefill_capture_selected=lambda nrows: nrows == rows)
+        return owner, child, plan, bank
+
+    up_runtime, up_state, up_plan, up_bank = projection("prq3", 4096, 5376, "identity")
+    down_runtime, down_state, down_plan, down_bank = projection(codec, 5376, 4096, transform)
+    up = NS(quant_method=NS(runtime=up_runtime))
+    method = NS(runtime=down_runtime)
+    down = NS(quant_method=method, _prq_relu2_down_prefill=True)
+    act = object()
+    method._shared_packet_up_proj = lambda: up
+    method._shared_relu2_startup_binding = (lambda: down, lambda: act)
+    method._calibrated_shared_packets = {rows: (
+        NS(rows=rows, up=up_state, down=down_state), up_plan, down_plan, up_bank, down_bank, scalar, scalar
+    )}
+    call.runner.shared_experts._layer = NS(up_proj=up, down_proj=down)
+    manager = NS(_get_workspace_id=lambda: 0, _current_workspaces=[arena])
+    monkeypatch.setattr(workspace, "is_workspace_manager_initialized", lambda: True)
+    monkeypatch.setattr(workspace, "current_workspace_manager", lambda: manager)
+    monkeypatch.setattr(policy, "pure_prefill_proven", lambda nrows: nrows == rows)
+
+    def selected():
+        with outputs.caller_outputs(call.runner, x, logits, source, None, routed, destination):
+            assert outputs.routed_output(runtime, x) is routed
+            return outputs.shared_output(down_bank, logical)
+
+    if legacy_match:
+        def unexpected_probe(*args):
+            raise AssertionError("existing direct caller must bypass the extra packet checks")
+        monkeypatch.setattr(outputs, "_calibrated_prq_packet_shared_bank", unexpected_probe)
+        assert selected() is destination
+    else:
+        assert selected() is destination
+        with monkeypatch.context() as patch:
+            patch.setattr(down_state.query, "output_mode", "functional")
+            assert selected() is None
+        with monkeypatch.context() as patch:
+            patch.setattr(up.quant_method, "runtime", None)
+            assert selected() is None
+        with monkeypatch.context() as patch:
+            patch.setattr(down_bank, "values", destination)
+            assert selected() is None
