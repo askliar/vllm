@@ -17,6 +17,7 @@ from vllm.utils.torch_utils import (
 )
 
 _ROWS = (1024, 2048, 4096, 8192)
+_GATE_SPLITTING_OP = "vllm::b12x_gate_fp32_storage_prefill_out"
 
 
 def _rows_for_width(n):
@@ -93,7 +94,7 @@ def _program(layer, rows):
     return program
 
 
-def _eager_gate_prefill(layer, source):
+def _eager_gate_prefill(layer, source, *, out=None):
     """Return functional FP32 logits, or None to retain existing dispatch."""
     if torch.compiler.is_compiling():
         return None
@@ -102,7 +103,6 @@ def _eager_gate_prefill(layer, source):
         or source.shape[1] != 4096
         or source.dtype != torch.bfloat16
         or not _weight_eligible(layer)
-        or source.shape[0] not in _rows_for_width(layer.weight.shape[0])
         or source.device != layer.weight.device
         or not source.is_contiguous()
         or source.data_ptr() % 16
@@ -116,18 +116,28 @@ def _eager_gate_prefill(layer, source):
 
     if not pure_prefill_proven(source.shape[0]) or not _ordinary48(source.device):
         return None
+    rows = source.shape[0]
+    supported = _rows_for_width(layer.weight.shape[0])
+    capacity = next((n for n in supported if rows <= n), None)
+    if type(rows) is not int or rows < 1 or capacity is None:
+        return None
     try:
-        program = _program(layer, source.shape[0])
+        if rows != capacity:
+            from flashinfer.experimental.bolt.gemm import gate
+
+            if getattr(gate, "LIVE_M_PREFILL", None) != (1, 8192):
+                return None
+        program = _program(layer, capacity)
     except ImportError:
         return None
-    # Functional lifetime: each invocation owns C, including captured calls.
-    output = torch.empty(
-        (source.shape[0], layer.weight.shape[0]),
-        dtype=torch.float32,
-        device=source.device,
-    )
-    program(source, layer.weight, output)
-    return output
+    if out is None:
+        out = torch.empty(
+            (source.shape[0], layer.weight.shape[0]),
+            dtype=torch.float32,
+            device=source.device,
+        )
+    program(source, layer.weight, out)
+    return out
 
 
 class _GateWarmupProvider:
@@ -174,7 +184,13 @@ def register_gate_prefill(layer):
 
         config = get_current_vllm_config_or_none()
         if config is not None and layer.prefix:
-            context = config.compilation_config.static_forward_context
+            compilation = config.compilation_config
+            if (
+                compilation.splitting_ops is not None
+                and _GATE_SPLITTING_OP not in compilation.splitting_ops
+            ):
+                compilation.splitting_ops.append(_GATE_SPLITTING_OP)
+            context = compilation.static_forward_context
             if context.get(layer.prefix, layer) is not layer:
                 raise ValueError("Duplicate Gate layer name: " + layer.prefix)
             context[layer.prefix] = layer
@@ -193,41 +209,50 @@ def _same_weight_view(actual, canonical):
 
 
 def _gate_dispatch(
-    source: torch.Tensor, weight: torch.Tensor, layer_name: LayerNameType
-) -> torch.Tensor:
-    """Runtime-only row/phase/resource decisions; safe F32 fallback inside op."""
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    layer_name: LayerNameType,
+    out: torch.Tensor,
+) -> None:
+    """Write the caller-owned logits seen by subsequent PIECEWISE graphs."""
+    from vllm.config import CUDAGraphMode
     from vllm.forward_context import get_forward_context, is_forward_context_available
 
     layer = None
     if is_forward_context_available():
-        layer = get_forward_context().no_compile_layers.get(
-            _resolve_layer_name(layer_name)
-        )
+        context = get_forward_context()
+        layer = context.no_compile_layers.get(_resolve_layer_name(layer_name))
     if layer is not None:
         if not _same_weight_view(weight, layer.weight):
             raise RuntimeError(
                 "Compiled Gate weight changed; invalidate dependent graphs"
             )
-        output = _eager_gate_prefill(layer, source)
-        if output is not None:
-            return output
+        # Fall back to phase-invariant arithmetic if this op was captured
+        # before the graph splitter kept it outside shared PIECEWISE graphs.
+        if not (
+            context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            if _eager_gate_prefill(layer, source, out=out) is not None:
+                return
     # This op is admitted only for the SM121 FP32-weight Gate path. Original
     # unsupported-row/phase behavior casts A to FP32 before its unquantized GEMM.
-    return torch.nn.functional.linear(source.float(), weight)
+    torch.mm(source.float(), weight.t(), out=out)
 
 
-def _gate_dispatch_fake(source, weight, layer_name):
-    return source.new_empty((source.shape[0], weight.shape[0]), dtype=torch.float32)
+def _gate_dispatch_fake(source, weight, layer_name, out):
+    return None
 
 
 direct_register_custom_op(
-    op_name="b12x_gate_fp32_storage_prefill",
+    op_name="b12x_gate_fp32_storage_prefill_out",
     op_func=_gate_dispatch,
+    mutates_args=["out"],
     fake_impl=_gate_dispatch_fake,
     tags=(torch.Tag.needs_exact_strides,),
 )
 _gate_dispatch_op = eager_bypass_custom_op(
-    "b12x_gate_fp32_storage_prefill", _gate_dispatch
+    "b12x_gate_fp32_storage_prefill_out", _gate_dispatch
 )
 
 
@@ -254,4 +279,12 @@ def gate_prefill(layer, source):
         return None
     if torch.is_grad_enabled() and (source.requires_grad or layer.weight.requires_grad):
         return None
-    return _gate_dispatch_op(source, layer.weight, layer._b12x_gate_op_name)
+    # Allocate in traced code. Replay consumers use this same graph-owned
+    # address while the split op writes the latest invocation's logits.
+    out = torch.empty(
+        (source.shape[0], layer.weight.shape[0]),
+        dtype=torch.float32,
+        device=source.device,
+    )
+    _gate_dispatch_op(source, layer.weight, layer._b12x_gate_op_name, out)
+    return out

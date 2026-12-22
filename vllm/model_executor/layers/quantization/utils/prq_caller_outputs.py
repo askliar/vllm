@@ -118,6 +118,41 @@ def _l70_native_packet_shared_bank(shared, source, destination):
     return bank
 
 
+def _paired_native_shared_bank(shared, source, destination):
+    """Find the existing quantized NVFP4/G16 Down with a provided output."""
+    if destination is None:
+        return None
+    from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill
+
+    layer = getattr(shared, "_layer", None)
+    up = getattr(getattr(layer, "up_proj", None), "b12x_nvfp4_packed_weight", None)
+    down = getattr(layer, "down_proj", None)
+    weight = getattr(down, "b12x_nvfp4_packed_weight", None)
+    activation = getattr(down, "_b12x_shared_prefill_activation_scale", None)
+    arena = b12x_prefill._A4_ARENAS.get(source.device)
+    if up is None or weight is None or activation is None or arena is None:
+        return None
+    owners = getattr(down, "_b12x_shared_prefill_owners", None) or {}
+    rows = source.shape[0]
+    for owner in owners.values():
+        query = owner.plan.query
+        if (
+            owner.closed or owner.weight is not weight or owner.activation_scale is not activation
+            or query.expected_m != rows or query.num_tokens != rows
+            or query.activation_mode != "quantized"
+            or query.output_mode != "provided" or query.workspace_form != "provided"
+            or owner.plan.prepared is None or owner.plan.prepared.closed
+            or arena[0].numel() < owner.required
+        ):
+            continue
+        protected = (
+            arena[0], activation, up.values, up.scale_mma, up.global_scale,
+            weight.values, weight.scale_mma, weight.global_scale,
+        )
+        if not any(_overlap(destination, value) for value in protected):
+            return weight
+    return None
+
 def _destination(
     layer, source, router_logits, shared_input, input_ids, out, shared_out
 ):
@@ -370,6 +405,8 @@ def _destination(
             _descriptor(shared_out),
         )
     g128_reads = ()
+    native_pair = False
+    paired_raw = False
     expected_shared_codec = None
     paired_premapped_8k = False
     l70_packet = False
@@ -384,7 +421,13 @@ def _destination(
         ):
             return None
         geometry = prefill._geometry()
-        if geometry == (384, 1024, 2048) and rows not in (1024, 8192):
+        selected_role = prefill._calibrated_role(rows, top_k)
+        native_pair = (geometry, selected_role) == ((384, 1024, 2048), "calibrated_row_a4_p1_dual32_raw_e384_i2048_v50")
+        paired_raw = native_pair or (
+            rows in (2048, 4096)
+            and (geometry, selected_role) == ((256, 1024, 1536), "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50")
+        )
+        if geometry == (384, 1024, 2048) and rows not in (1024, 8192) and not native_pair:
             return None
         if geometry == (448, 1024, 2560) and rows not in (1024, 8192):
             return None
@@ -401,9 +444,10 @@ def _destination(
         if geometry == (256, 1024, 1536) and rows in _L70_NATIVE_PACKET_CALLER_ROWS:
             expected = ("calibrated_row_a4_p1_dual32_raw_e256_i1536_v50", "prq3")
             l70_packet = True
+        if paired_raw:
+            expected = (selected_role, None)
         if expected is None:
             return None
-        selected_role = prefill._calibrated_role(rows, top_k)
         paired_premapped_8k = (
             rows == 8192
             and geometry == (256, 1024, 2048)
@@ -437,7 +481,7 @@ def _destination(
             or execution.query.prq_a4_scale_domain != "raw_signed"
         ):
             return None
-        if l70_packet and (
+        if (l70_packet or paired_raw) and (
             execution.override.prq_row_a4_premapped
             or execution.override.prq1_paired_atomic_w1
             or not execution.query.prq_w2s
@@ -479,8 +523,22 @@ def _destination(
             == (4096, 5376)
         ):
             shared_weight = packed
-    if l70_packet:
+    if native_pair:
+        shared_weight = _paired_native_shared_bank(shared, source, shared_out)
+    elif paired_raw:
+        shared_weight = None
+    elif l70_packet:
         shared_weight = _l70_native_packet_shared_bank(shared, source, shared_out)
+    elif paired_premapped_8k:
+        down = getattr(getattr(shared, "_layer", None), "down_proj", None)
+        method = getattr(down, "quant_method", None)
+        if getattr(method, "prefix", "").endswith(".layers.65.mixer.shared_experts.down_proj"):
+            packet_bank = _l70_native_packet_shared_bank(shared, source, shared_out)
+            if packet_bank is not None:
+                packet = method._native_shared_up_packets[rows][0]
+                if packet.down.query.activation_mode == "quantized":
+                    shared_weight = packet_bank
+                    expected_shared_codec = "prq3"
     shared_destination = shared_out
     if (
         shared_weight is None

@@ -348,6 +348,7 @@ def shared_prefill_owner(
     warmup=False,
     input_transform="identity",
     _validate_on_lookup=True,
+    _live_capacity=None,
 ):
     """Return a normal prepared owner for an eligible native prefill call
     (`warmup`: the declared warm-up call, which has no phase proof)."""
@@ -361,11 +362,26 @@ def shared_prefill_owner(
     transformed = input_transform != "identity"
     if transformed and not _relu2_static_eligible(layer, source):
         return None
+    if torch.compiler.is_compiling():
+        return None
     weight = layer.b12x_nvfp4_packed_weight
+    rows = source.shape[0]
+    anchors = _native_shared_prefill_rows(layer, weight)
+    a4 = getattr(layer, "b12x_native_shared_prefill_a4", True)
+    if _live_capacity is not None and (
+        not warmup or type(_live_capacity) is not int or _live_capacity != rows or rows not in anchors
+    ):
+        raise ValueError("native Shared live capacity warmup requires an exact core span")
+    if _live_capacity is None and rows not in anchors:
+        if a4 is not True or transformed or type(rows) is not int or rows <= 128:
+            return None
+        _live_capacity = next((n for n in anchors if rows < n), None)
+        if _live_capacity is None:
+            return None
+    if _live_capacity is not None and (a4 is not True or transformed):
+        return None
     if (
-        torch.compiler.is_compiling()
-        or ".shared_experts." not in getattr(layer, "prefix", "")
-        or source.shape[0] not in _native_shared_prefill_rows(layer, weight)
+        ".shared_experts." not in getattr(layer, "prefix", "")
         or weight.global_scale_kind != "multiplier"
         or (weight.out_features, weight.in_features) not in ((5376, 4096), (4096, 5376))
         or weight.padded_in_features != weight.in_features
@@ -390,7 +406,6 @@ def shared_prefill_owner(
             raise RuntimeError("native shared prefill requires eager preparation")
         identity = detect_device(source.device).identity
         layer._b12x_shared_prefill_device = identity
-    a4 = getattr(layer, "b12x_native_shared_prefill_a4", True)
     activation_scale = None
     if a4:
         activation_scale = getattr(layer, "_b12x_shared_prefill_activation_scale", None)
@@ -424,6 +439,11 @@ def shared_prefill_owner(
         ):
             query = replace(query, output_mode="provided")
         query = replace(query, workspace_form="provided")
+        if _live_capacity is not None:
+            query = replace(
+                query, num_tokens=_live_capacity, expected_m=None,
+                output_mode="provided" if (weight.out_features, weight.in_features) == (4096, 5376) else "functional",
+            )
     else:
         query = api.query_from_call(source, weight, activation_mode="a16")
     workspace_owner = None
@@ -508,6 +528,10 @@ def warm_shared_prefill(layer, api, capacity):
         owner = shared_prefill_owner(layer, source, api, warmup=True)
         if owner is not None:
             owner.run(source, api)
+        if getattr(layer, "b12x_native_shared_prefill_a4", True) is True:
+            live = shared_prefill_owner(layer, source, api, warmup=True, _live_capacity=rows)
+            if live is not None and live is not owner:
+                live.run(source, api)
         if _relu2_static_eligible(layer, source):
             # Startup sees the projection without the parent MLP's act_fn.
             # Both programs use the same per-device activation arena.

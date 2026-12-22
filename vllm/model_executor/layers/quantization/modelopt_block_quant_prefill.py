@@ -7,6 +7,7 @@ qualified rows before serving. Decode and other shapes retain the default Plan.
 """
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import torch
 
@@ -51,7 +52,10 @@ def _weight_identity(weight):
 
 class _Q8PrefillOwner:
     def __init__(self, plan, weight, source, *, shared=None, out=None):
-        from flashinfer.experimental.bolt.preparation import PreparationSession, PreparedCall
+        from flashinfer.experimental.bolt.preparation import (
+            PreparationSession,
+            PreparedCall,
+        )
 
         self.plan, self.weight = plan, weight
         self.joined = shared is not None
@@ -163,10 +167,15 @@ def q8_latent_prefill_owner(layer, source, api, *, bias=None, warmup=False):
     """Select proven ordinary40/48 Q8 calls; warmup has no serving phase."""
     weight = layer.b12x_block_weight
     shape = _q8_latent_shape(layer)
+    if torch.compiler.is_compiling() or shape is None:
+        return None
+    rows = source.shape[0]
+    capacities = _Q8_PREFILL_ROWS[shape]
+    capacity = next((n for n in capacities if rows <= n), None)
     if (
-        torch.compiler.is_compiling()
-        or shape is None
-        or source.shape[0] not in _Q8_PREFILL_ROWS.get(shape, ())
+        type(rows) is not int
+        or rows <= 128
+        or capacity is None
         or source.dtype != torch.bfloat16
         or bias is not None
     ):
@@ -177,7 +186,9 @@ def q8_latent_prefill_owner(layer, source, api, *, bias=None, warmup=False):
         return None
     if not _q8_ordinary_prefill_device(source.device):
         return None
-    from flashinfer.experimental.bolt.moe.nemotron_h_prefill import plan_q8_latent_prefill
+    from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
+        plan_q8_latent_prefill,
+    )
     from flashinfer.experimental.bolt.preparation.device import detect_device
 
     capturing = torch.cuda.is_current_stream_capturing()
@@ -188,6 +199,12 @@ def q8_latent_prefill_owner(layer, source, api, *, bias=None, warmup=False):
         identity = detect_device(source.device).identity
         layer._b12x_q8_prefill_device = identity
     query = api.query_from_call(source, weight, activation_mode="a16")
+    if rows != capacity:
+        from .modelopt_prq_prefill import ordinary_prefill_device
+
+        if not ordinary_prefill_device(source.device):
+            return None
+        query = replace(query, num_tokens=capacity, expected_m=None)
     owners = getattr(layer, "_b12x_q8_prefill_owners", {})
     owner = owners.get(query)
     if owner is not None:
@@ -231,10 +248,16 @@ def warm_q8_latent_prefill(layer, api, token_counts, output_dtype):
             owner.run(source, api)
 
 
-# Whole-layer measurements support both exact core row counts. Decode and
-# mixed rows still require the ordinary phase-invariant fallback.
-_Q8_OUTPUT_JOIN_ROWS = (1024, 2048, 4096, 8192)
+# Join queries own a prepared capacity while the launch uses actual rows.
 _Q8_OUTPUT_JOIN_CAPABILITY_ROWS = (1024, 2048, 4096, 8192)
+
+
+def _q8_output_join_capacity(rows):
+    if type(rows) is not int or not 129 <= rows <= _Q8_OUTPUT_JOIN_CAPABILITY_ROWS[-1]:
+        return None
+    return next(
+        capacity for capacity in _Q8_OUTPUT_JOIN_CAPABILITY_ROWS if rows <= capacity
+    )
 
 
 def _q8_output_join_device(device):
@@ -285,8 +308,7 @@ def q8_latent_output_join_enabled(layer):
     rows = getattr(proof, "logical_rows", None)
     weight = getattr(layer, "b12x_block_weight", None)
     return bool(
-        type(rows) is int
-        and rows in _Q8_OUTPUT_JOIN_ROWS
+        _q8_output_join_capacity(rows) is not None
         and pure_prefill_proven(rows)
         and weight is not None
         and _q8_latent_shape(layer) == (4096, 1024)
@@ -306,20 +328,21 @@ def q8_latent_output_join_owner(
     warmup=False,
     out=None,
     prepared_only=False,
+    warmup_mask_m=False,
 ):
     """A separate prepared role shares the canonical Q8 bank, never its own copy."""
     weight = getattr(layer, "b12x_block_weight", None)
     if source.ndim != 2:
         return None
     rows = source.shape[0]
-    allowed = _Q8_OUTPUT_JOIN_CAPABILITY_ROWS if warmup else _Q8_OUTPUT_JOIN_ROWS
+    capacity = _q8_output_join_capacity(rows)
     if (
         torch.compiler.is_compiling()
         or weight is None
         or _q8_latent_shape(layer) != (4096, 1024)
         or not _q8_output_join_topology(layer)
-        or rows not in allowed
-        or source.ndim != 2
+        or capacity is None
+        or (warmup and rows != capacity)
         or shared.ndim != 2
         or tuple(source.shape) != (rows, 1024)
         or tuple(shared.shape) != (rows, 4096)
@@ -343,7 +366,9 @@ def q8_latent_output_join_owner(
         return None
     if not _q8_output_join_device(source.device):
         return None
-    from flashinfer.experimental.bolt.moe.nemotron_h_prefill import plan_q8_latent_output_join
+    from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
+        plan_q8_latent_output_join,
+    )
     from flashinfer.experimental.bolt.preparation.device import detect_device
 
     capturing = torch.cuda.is_current_stream_capturing()
@@ -359,17 +384,21 @@ def q8_latent_output_join_owner(
         activation_mode="a16",
         **({"out": out} if out is not None else {}),
     )
+    query = replace(query, num_tokens=capacity, expected_m=None)
+    mask_m = warmup_mask_m if warmup else rows % 64 != 0
+    owner_key = (query, mask_m)
     owners = getattr(layer, "_b12x_q8_output_join_owners", {})
-    owner = owners.get(query)
+    owner = owners.get(owner_key)
     if owner is not None:
         owner.validate(weight)
         return owner
     if prepared_only:
-        raise RuntimeError(
-            "Compiled Q8 join requires an exact startup-warmed output role"
-        )
+        raise RuntimeError("Compiled Q8 join requires a startup-warmed output capacity")
     plan = plan_q8_latent_output_join(
-        query, device_identity=identity, sm_budget=identity.sm_count
+        query,
+        device_identity=identity,
+        sm_budget=identity.sm_count,
+        mask_m=mask_m,
     )
     if plan is None:
         return None
@@ -377,13 +406,13 @@ def q8_latent_output_join_owner(
         raise RuntimeError("Q8 joined capture requires an exact eager call")
     for existing in owners.values():
         existing.validate(weight)
-    if len(owners) >= 2 * len(_Q8_OUTPUT_JOIN_CAPABILITY_ROWS):
+    if len(owners) >= 4 * len(_Q8_OUTPUT_JOIN_CAPABILITY_ROWS):
         raise RuntimeError("Q8 joined query set changed; invalidate graphs and reload")
     owner = _Q8PrefillOwner(plan, weight, source, shared=shared, out=out)
     if not owners:
         layer._b12x_q8_output_join_owners = owners
-    owners[query] = owner
-    logger.info_once("B12X Q8 latent output join plan, %d rows", rows)
+    owners[owner_key] = owner
+    logger.info_once("B12X Q8 latent output join plan, %d-row capacity", capacity)
     return owner
 
 
@@ -399,7 +428,12 @@ def warm_q8_latent_output_join(layer, api, token_counts, output_dtype):
     weight = layer.b12x_block_weight
     if not _q8_output_join_device(weight.values.device):
         return
-    capacity = max(token_counts, default=0)
+    logical_limit = min(
+        max(token_counts, default=0), _Q8_OUTPUT_JOIN_CAPABILITY_ROWS[-1]
+    )
+    capacity = _q8_output_join_capacity(logical_limit)
+    if capacity is None:
+        return
     for rows in _Q8_OUTPUT_JOIN_CAPABILITY_ROWS:
         if rows > capacity:
             continue
@@ -409,24 +443,30 @@ def warm_q8_latent_output_join(layer, api, token_counts, output_dtype):
         shared = torch.zeros(
             (rows, 4096), dtype=output_dtype, device=weight.values.device
         )
-        owner = q8_latent_output_join_owner(layer, source, shared, api, warmup=True)
-        if owner is not None:
-            owner.run(source, api, shared=shared)
-        if (
-            getattr(layer, "_b12x_q8_output_join_compiled_capable", False)
-            and rows in _Q8_OUTPUT_JOIN_ROWS
-        ):
-            out = torch.empty_like(shared)
-            provided = q8_latent_output_join_owner(
+        for mask_m in (False, True):
+            owner = q8_latent_output_join_owner(
                 layer,
                 source,
                 shared,
                 api,
                 warmup=True,
-                out=out,
+                warmup_mask_m=mask_m,
             )
-            if provided is not None:
-                provided.run(source, api, shared=shared, out=out)
+            if owner is not None:
+                owner.run(source, api, shared=shared)
+            if getattr(layer, "_b12x_q8_output_join_compiled_capable", False):
+                out = torch.empty_like(shared)
+                provided = q8_latent_output_join_owner(
+                    layer,
+                    source,
+                    shared,
+                    api,
+                    warmup=True,
+                    out=out,
+                    warmup_mask_m=mask_m,
+                )
+                if provided is not None:
+                    provided.run(source, api, shared=shared, out=out)
 
 
 _Q8_JOIN_SPLITTING_OP = "vllm::q8_latent_output_join_out"
@@ -536,9 +576,9 @@ def _run_compiled_q8_join(source, shared, out, values, metadata, prefix):
     # If a backend accidentally captures this dispatcher despite splitting,
     # never freeze pure-prefill join selection into a phase-agnostic graph.
     if (
-        source.shape[0] in _Q8_OUTPUT_JOIN_ROWS
+        not torch.cuda.is_current_stream_capturing()
+        and _q8_output_join_capacity(source.shape[0]) is not None
         and q8_latent_output_join_enabled(layer)
-        and not torch.cuda.is_current_stream_capturing()
     ):
         api = get_b12x_blockscaled()
         if api is not None:

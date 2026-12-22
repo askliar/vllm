@@ -41,6 +41,7 @@ from vllm.model_executor.layers.quantization import modelopt_prq_bolt as bolt
 from vllm.model_executor.layers.quantization.modelopt_prq_prefill import (
     make_retained_g32_prefill,
     make_routed_prefill,
+    ordinary_prefill_device,
     prefill_device_resource,
     pure_prefill_proven,
     retained_g16_packing_supported,
@@ -920,7 +921,9 @@ class PrqLinearRuntime:
         for child in owners:
             prepared = child.prepared
             if prepared is None or prepared.closed or not prepared.programs:
-                raise RuntimeError("shared A4 capture requires live eagerly run programs")
+                raise RuntimeError(
+                    "shared A4 capture requires live eagerly run programs"
+                )
             programs.append(
                 (
                     id(child),
@@ -930,7 +933,10 @@ class PrqLinearRuntime:
                 )
             )
         if linked_raw:
-            from flashinfer.experimental.bolt._lib.compile_plan import _RESIDENT_PROGRAMS, program_keys
+            from flashinfer.experimental.bolt._lib.compile_plan import (
+                _RESIDENT_PROGRAMS,
+                program_keys,
+            )
             from flashinfer.experimental.bolt.preparation.types import Plan
 
             for child in children:
@@ -1004,7 +1010,9 @@ class PrqLinearRuntime:
                         id(state),
                         launchers,
                         tuple(
-                            sorted((str(key), id(_RESIDENT_PROGRAMS[key])) for key in keys)
+                            sorted(
+                                (str(key), id(_RESIDENT_PROGRAMS[key])) for key in keys
+                            )
                         ),
                     )
                 )
@@ -1021,35 +1029,75 @@ class PrqLinearRuntime:
             tuple(self._prefill_tensor_signature(t) for t in tensors),
         )
 
-    def _prefill_capture_selected(self, rows):
-        if (
-            not self.shared_prefill_capture
-            or rows not in (1024, 2048, 4096, 8192)
-            or rows > self.capacity
-            or not pure_prefill_proven(rows)
-        ):
-            return False
-        from vllm.config import CUDAGraphMode
-        from vllm.forward_context import get_forward_context
-
-        # Preserve splitting-op PIECEWISE and FULL decode capture policies.
+    def _raw_prefill_selected(self, rows):
         return (
-            get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+            self.shared_prefill_capture
+            and type(rows) is int
+            and 0 < rows <= min(self.capacity, 8192)
+            and pure_prefill_proven(rows)
             and self._relu2_stream_ok()
         )
 
-    def _remember_prefill_capture(self, rows, workspace, *, transform=None):
+    def _prefill_capture_selected(self, rows):
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+
+        # A splitting op can run A4 outside PIECEWISE capture. Capturing
+        # this op itself is still limited to ordinary whole-layer graphs.
+        return (
+            self._raw_prefill_selected(rows)
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        )
+
+    def _prefill_capture_key(self, rows, transform):
+        if transform is not None:
+            return (rows, transform) if rows in (1024, 2048, 4096, 8192) else None
+        if rows in (1024, 2048, 4096, 8192):
+            return rows
+        if not self._prefill_capture_selected(rows):
+            return None
+        return self._identity_capacity_key(rows)
+
+    def _identity_capacity_key(self, rows):
+        prepared = self.plans[False].prepared
+        if prepared is None or prepared.closed:
+            return None
+        regime = prepared.state
+        state = regime.resolve_rows(rows)
+        query = state.query
+        if (
+            state is not regime.capacity
+            or state.input_transform != "identity"
+            or query.activation_mode != "quantized"
+            or query.expected_m is not None
+            or query.output_mode != "provided"
+            or query.workspace_form != "provided"
+        ):
+            return None
+        return (query.num_tokens, "identity_capacity")
+
+    def _remember_prefill_capture(
+        self, rows, workspace, *, transform=None, startup=False
+    ):
         from vllm.v1.worker.workspace import (
             current_workspace_manager,
             is_workspace_manager_initialized,
         )
 
-        if (
-            not self.shared_prefill_capture
-            or rows not in (1024, 2048, 4096, 8192)
-            or workspace is None
-            or not is_workspace_manager_initialized()
-        ):
+        if not self.shared_prefill_capture:
+            return
+        key = self._prefill_capture_key(rows, transform)
+        keys = set() if key is None else {key}
+        if startup:
+            if transform is not None or rows != min(self.capacity, 8192):
+                raise RuntimeError("shared A4 startup requires its raw capacity primer")
+            key = self._identity_capacity_key(rows)
+            if key is None:
+                raise RuntimeError(
+                    "shared A4 startup requires a live identity capacity"
+                )
+            keys.add(key)
+        if not keys or workspace is None or not is_workspace_manager_initialized():
             return
         manager = current_workspace_manager()
         slot = manager._get_workspace_id()
@@ -1058,9 +1106,8 @@ class PrqLinearRuntime:
             raise RuntimeError("actual shared A4 warm call did not use current scratch")
         # Weak refs do not retain an obsolete arena or a second weight bank
         # when model profiling grows/replaces the manager's current storage.
-        key = rows if transform is None else (rows, transform)
         plan = self.plans[False] if transform is None else self.prefill_relu2_roles[key]
-        self._prefill_capture_warmed[key] = (
+        witness = (
             weakref.ref(manager),
             slot,
             weakref.ref(arena),
@@ -1070,15 +1117,24 @@ class PrqLinearRuntime:
             weakref.ref(plan),
             self._prefill_capture_state(plan),
         )
+        for key in keys:
+            self._prefill_capture_warmed[key] = witness
 
     def _prefill_capture_workspace(self, rows, *, transform=None):
+        key = self._prefill_capture_key(rows, transform)
+        if key is None:
+            raise RuntimeError(
+                "shared A4 capture requires an admitted prepared row owner"
+            )
+        plan = self.plans[False] if transform is None else self.prefill_relu2_roles[key]
+        return self._workspace_from_capture_proof(key, plan)
+
+    def _workspace_from_capture_proof(self, key, plan):
         from vllm.v1.worker.workspace import (
             current_workspace_manager,
             is_workspace_manager_initialized,
         )
 
-        key = rows if transform is None else (rows, transform)
-        plan = self.plans[False] if transform is None else self.prefill_relu2_roles[key]
         proof = self._prefill_capture_warmed.get(key)
         if proof is None or not is_workspace_manager_initialized():
             raise RuntimeError("shared A4 capture requires a real eager API call")
@@ -1109,7 +1165,14 @@ class PrqLinearRuntime:
         return workspace
 
     def _run(
-        self, x: torch.Tensor, bias, decode: bool, out=None, *, _capture_workspace=None
+        self,
+        x: torch.Tensor,
+        bias,
+        decode: bool,
+        out=None,
+        *,
+        _capture_workspace=None,
+        _startup_identity=False,
     ) -> torch.Tensor:
         if out is None:
             out = x.new_empty((x.shape[0], self.outputs))
@@ -1149,8 +1212,25 @@ class PrqLinearRuntime:
             and not decode
             and not torch.cuda.is_current_stream_capturing()
         ):
-            self._remember_prefill_capture(x.shape[0], options.get("workspace"))
+            self._remember_prefill_capture(
+                x.shape[0], options.get("workspace"), startup=_startup_identity
+            )
         return result
+
+    def warm_identity_prefill(self):
+        if not self.shared_prefill_capture or not self._relu2_stream_ok():
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("shared A4 startup requires an eager stream")
+        rows = min(self.capacity, 8192)
+        source = torch.zeros((rows, self.k), dtype=torch.bfloat16, device=self.device)
+        self._run(source, None, False, _startup_identity=True)
+
+    def validate_identity_prefill(self):
+        if not self.shared_prefill_capture or not self._relu2_stream_ok():
+            return
+        key = self._identity_capacity_key(min(self.capacity, 8192))
+        self._workspace_from_capture_proof(key, self.plans[False])
 
     def _relu2_stream_ok(self) -> bool:
         """Whether the current stream is an ordinary 48-SM GB10 stream."""
@@ -1255,13 +1335,13 @@ class PrqLinearRuntime:
         if x.dtype != torch.bfloat16 or x.shape[-1] != self.k:
             raise ValueError("PRQ dense execution requires BF16 [..., K] input")
         rows = x.numel() // self.k
+        capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+        raw_prefill = not warmup and self._raw_prefill_selected(rows)
         prefill_capture = (
-            self.shared_prefill_capture
-            and not warmup
-            and self._prefill_capture_selected(rows)
+            capturing and raw_prefill and self._prefill_capture_selected(rows)
         )
         capture_workspace = None
-        if prefill_capture and x.is_cuda and torch.cuda.is_current_stream_capturing():
+        if prefill_capture:
             # Reject cold/stale calls before allocating output or invoking mm.
             capture_workspace = self._prefill_capture_workspace(rows)
         shape = (*x.shape[:-1], self.outputs)
@@ -1269,11 +1349,15 @@ class PrqLinearRuntime:
             out = x.new_empty(shape)
         if not rows:
             return out
-        decode = rows if warmup else (0 if prefill_capture else self._decode(rows))
-        if x.is_cuda and torch.cuda.is_current_stream_capturing():
+        decode = rows if warmup else (0 if raw_prefill else self._decode(rows))
+        if capturing:
             from vllm.forward_context import is_forward_context_available
 
             if is_forward_context_available() and not prefill_capture:
+                if raw_prefill:
+                    # The ordinary owner is eligible, but this op is still
+                    # expected to be split out of any true PIECEWISE capture.
+                    _check_capture(rows, self.graph_sizes, self.warmed)
                 if decode != rows:
                     raise RuntimeError(
                         "PRQ CUDA graph capture requires decode (A16) rows"
@@ -1419,7 +1503,9 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             layer.weight_scale.data[-padding:].view(torch.uint8).zero_()
         config = get_current_vllm_config()
         capacity = _token_capacity(config, self.graph_sizes)
-        prefill_global = _load_scalar(layer.prefill_global, f"{self.prefix}.prefill_global")
+        prefill_global = _load_scalar(
+            layer.prefill_global, f"{self.prefix}.prefill_global"
+        )
         input_scale = _load_scalar(
             layer.input_scale, f"{self.prefix}.input_scale", kind="input_scale"
         )
@@ -1537,8 +1623,14 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 ),
                 warmup=True,
             )
-        if self.runtime.prefill_relu2 and self.runtime.packed.codec in ("prq3", "prq3_g16"):
+        if self.runtime.shared_prefill_capture or self._has_shared_relu2_startup():
             layer.b12x_warmup_provider = self
+
+    def _has_shared_relu2_startup(self):
+        return self.runtime.prefill_relu2 and self.runtime.packed.codec in (
+            "prq3",
+            "prq3_g16",
+        )
 
     def bind_shared_relu2_activation(self, layer, act_fn):
         """Cold MLP binding; no plans, device queries or synthetic phase context."""
@@ -1547,25 +1639,43 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
     def _bind_native_shared_up_packet(self, layer, up_proj):
         suffix = ".mixer.shared_experts.down_proj"
         if (
-            not self.prefix.endswith((".layers.21" + suffix, ".layers.70" + suffix))
+            not self.prefix.endswith(
+                (
+                    ".layers.21" + suffix,
+                    ".layers.43" + suffix,
+                    ".layers.65" + suffix,
+                    ".layers.70" + suffix,
+                )
+            )
             or getattr(layer, "prefix", None) != self.prefix
-            or getattr(up_proj, "prefix", None) != self.prefix.removesuffix("down_proj") + "up_proj"
-            or self.codec != PRQ3 or self.group_size != 128
-            or getattr(layer, "tp_size", None) != 1 or getattr(up_proj, "tp_size", None) != 1
-            or getattr(layer, "bias", None) is not None or getattr(up_proj, "bias", None) is not None
+            or getattr(up_proj, "prefix", None)
+            != self.prefix.removesuffix("down_proj") + "up_proj"
+            or self.codec != PRQ3
+            or self.group_size != 128
+            or getattr(layer, "tp_size", None) != 1
+            or getattr(up_proj, "tp_size", None) != 1
+            or getattr(layer, "bias", None) is not None
+            or getattr(up_proj, "bias", None) is not None
             or get_current_vllm_config().parallel_config.use_ubatching
         ):
             return False
-        from vllm.model_executor.kernels.linear.nvfp4.b12x import B12xNvFp4W4A16LinearKernel
-        from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
+        from vllm.model_executor.kernels.linear.nvfp4.b12x import (
+            B12xNvFp4W4A16LinearKernel,
+        )
+        from vllm.model_executor.layers.quantization.modelopt import (
+            ModelOptLinearMethod,
+        )
 
         method = getattr(up_proj, "quant_method", None)
         if (
             type(method) is not ModelOptLinearMethod
             or type(method.kernel) is not B12xNvFp4W4A16LinearKernel
-            or method._native_shared_relu2_kernel_hook("bind_calibrated_shared_packet") is None
+            or method._native_shared_relu2_kernel_hook("bind_calibrated_shared_packet")
+            is None
         ):
             return False
+        if self.prefix.endswith((".layers.43" + suffix, ".layers.65" + suffix)):
+            self._native_shared_up_packet_middles = ()
         self._native_shared_up_proj = weakref.ref(up_proj)
         return True
 
@@ -1576,11 +1686,18 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         up_proj = bridge() if bridge is not None else None
         down = self.runtime
         if (
-            up_proj is None or rows not in (1024, *self._native_shared_up_packet_middles, 8192)
+            up_proj is None
+            or rows not in (1024, *self._native_shared_up_packet_middles, 8192)
+            or (
+                rows != 8192
+                and self.prefix.endswith(".layers.65.mixer.shared_experts.down_proj")
+            )
             or transform != "relu2_cuda_then_bf16_v1"
             or getattr(up_proj, "b12x_native_shared_prefill_a4", False) is not True
-            or not down.shared_prefill_capture or down.packed.codec != "prq3"
-            or down.packed.prq_sf_domain != "raw_signed" or down.packed.w2s_alpha is not None
+            or not down.shared_prefill_capture
+            or down.packed.codec != "prq3"
+            or down.packed.prq_sf_domain != "raw_signed"
+            or down.packed.w2s_alpha is not None
         ):
             return
         from flashinfer.experimental.bolt.gemm.blockscaled import _preparation
@@ -1592,18 +1709,28 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         owner = native.shared_prefill_owner(up_proj, source, api, warmup=True)
         if owner is None or owner.activation_scale is None:
             return
-        plan = down.plans[False] if middle else down.prefill_relu2_roles[(rows, transform)]
+        plan = (
+            down.plans[False] if middle else down.prefill_relu2_roles[(rows, transform)]
+        )
         packets = getattr(self, "_native_shared_up_packets", None)
         if refresh:
             selected = None if packets is None else packets.get(rows)
             if selected is None:
                 return
-            _, old_up, old_plan, old_up_prepared, old_down_prepared, bank, active = selected
+            _, old_up, old_plan, old_up_prepared, old_down_prepared, bank, active = (
+                selected
+            )
             if (
-                old_up is not owner or old_plan is not plan or old_up_prepared is not owner.plan.prepared
-                or old_down_prepared is not plan.prepared or bank is not down.packed or active is not down.activation_scale
+                old_up is not owner
+                or old_plan is not plan
+                or old_up_prepared is not owner.plan.prepared
+                or old_down_prepared is not plan.prepared
+                or bank is not down.packed
+                or active is not down.activation_scale
             ):
-                raise RuntimeError("native Shared Up packet startup changed its original owners")
+                raise RuntimeError(
+                    "native Shared Up packet startup changed its original owners"
+                )
             self._native_shared_up_ready = True
             return
         factory = getattr(_preparation, "_prepare_native_up_shared_packet", None)
@@ -1616,7 +1743,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         l21_endpoint = self.prefix.endswith(".layers.21.mixer.shared_experts.down_proj")
         if rows == 1024 and (native_l70 or l21_endpoint):
             packet = factory(owner.plan, plan, rows, _packet_ab4=True)
-        elif rows == 8192 and native_l70:
+        elif native_l70 and rows in (2048, 4096, 8192):
             packet = factory(owner.plan, plan, rows, _native_fp4_up_packet_n256=True)
         else:
             packet = factory(owner.plan, plan, rows)
@@ -1624,11 +1751,20 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             if packets is None:
                 packets = self._native_shared_up_packets = {}
             packets[rows] = (
-                packet, owner, plan, owner.plan.prepared, plan.prepared, down.packed, down.activation_scale,
+                packet,
+                owner,
+                plan,
+                owner.plan.prepared,
+                plan.prepared,
+                down.packed,
+                down.activation_scale,
             )
 
     def _try_native_shared_up_packet(self, layer, up_proj, x, act_fn):
-        from flashinfer.experimental.bolt._lib.compile_plan import _RESIDENT_PROGRAMS, program_keys
+        from flashinfer.experimental.bolt._lib.compile_plan import (
+            _RESIDENT_PROGRAMS,
+            program_keys,
+        )
         from vllm.model_executor.kernels.linear.nvfp4 import b12x_prefill as native
         from vllm.model_executor.layers.quantization.utils import prq_caller_outputs
         from vllm.v1.worker.workspace import is_workspace_manager_initialized
@@ -1640,45 +1776,76 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         packet, up, down_plan, up_prepared, down_prepared, down_bank, down_ag = selected
         down = self.runtime
         transform = "relu2_cuda_then_bf16_v1"
-        down_transform = None if rows in self._native_shared_up_packet_middles else transform
-        current_plan = down.plans[False] if down_transform is None else down.prefill_relu2_roles.get((rows, down_transform))
+        down_transform = (
+            None if rows in self._native_shared_up_packet_middles else transform
+        )
+        current_plan = (
+            down.plans[False]
+            if down_transform is None
+            else down.prefill_relu2_roles.get((rows, down_transform))
+        )
         if (
             not getattr(self, "_native_shared_up_ready", False)
             or self._native_shared_up_proj() is not up_proj
             or getattr(layer, "_prq_relu2_down_prefill", False) is not True
-            or getattr(up_proj, "bias", None) is not None or getattr(layer, "bias", None) is not None
+            or getattr(up_proj, "bias", None) is not None
+            or getattr(layer, "bias", None) is not None
             or getattr(up_proj, "b12x_native_shared_prefill_a4", False) is not True
-            or x.shape != (rows, 4096) or x.dtype != torch.bfloat16 or x.device != down.device
-            or not x.is_contiguous() or x.data_ptr() % 16 or not is_workspace_manager_initialized()
-            or not pure_prefill_proven(rows) or _on_shared_experts_stream() or not down._relu2_stream_ok()
+            or x.shape != (rows, 4096)
+            or x.dtype != torch.bfloat16
+            or x.device != down.device
+            or not x.is_contiguous()
+            or x.data_ptr() % 16
+            or not is_workspace_manager_initialized()
+            or not pure_prefill_proven(rows)
+            or _on_shared_experts_stream()
+            or not down._relu2_stream_ok()
             or self._shared_relu2_transform(act_fn) != transform
             or current_plan is not down_plan
-            or down.packed is not down_bank or down.activation_scale is not down_ag
-            or up.plan.prepared is not up_prepared or up_prepared.closed
-            or down_plan.prepared is not down_prepared or down_prepared.closed
+            or down.packed is not down_bank
+            or down.activation_scale is not down_ag
+            or up.plan.prepared is not up_prepared
+            or up_prepared.closed
+            or down_plan.prepared is not down_prepared
+            or down_prepared.closed
         ):
             return None
         # The same retained native owner, query and scalar serve all calls.
         owner = getattr(up_proj, "_b12x_shared_prefill_owners", {}).get(up.plan.query)
         if owner is not up:
             return None
-        up.validate(up_proj.b12x_nvfp4_packed_weight, activation_scale=up_proj._b12x_shared_prefill_activation_scale)
+        up.validate(
+            up_proj.b12x_nvfp4_packed_weight,
+            activation_scale=up_proj._b12x_shared_prefill_activation_scale,
+        )
         capturing = torch.cuda.is_current_stream_capturing()
         if capturing:
-            key, = program_keys(packet.producer)
-            if key not in _RESIDENT_PROGRAMS or not down._prefill_capture_selected(rows):
+            (key,) = program_keys(packet.producer)
+            if key not in _RESIDENT_PROGRAMS or not down._prefill_capture_selected(
+                rows
+            ):
                 return None
-        up_work = native._a4_arena(down.device, up.required)[:packet.up.required_workspace]
-        down_work = down._prefill_capture_workspace(rows, transform=down_transform)[:packet.down.required_workspace]
+        up_work = native._a4_arena(down.device, up.required)[
+            : packet.up.required_workspace
+        ]
+        down_work = down._prefill_capture_workspace(rows, transform=down_transform)[
+            : packet.down.required_workspace
+        ]
         logical = x.new_empty((rows, 5376))
         out = prq_caller_outputs.shared_output(down_bank, logical)
         if out is None:
             out = x.new_empty((rows, 4096))
         up.captured = up.captured or capturing
         with up.session.capture() if capturing else nullcontext():
-            return packet.run(x, up.weight, down_bank, up.activation_scale, down_ag, out,
-                              (up_work, down_work, logical))
-
+            return packet.run(
+                x,
+                up.weight,
+                down_bank,
+                up.activation_scale,
+                down_ag,
+                out,
+                (up_work, down_work, logical),
+            )
 
     def bind_calibrated_shared_packet(self, layer, up_proj):
         """Cold association of the two original Shared projections."""
@@ -1687,8 +1854,10 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         up_method = getattr(up_proj, "quant_method", None)
         if (
             type(up_method) is not ModelOptPrqLinearMethod
-            or self.codec != PRQ3 or self.group_size not in (16, 128)
-            or up_method.codec != PRQ3 or up_method.group_size not in (16, 128)
+            or self.codec != PRQ3
+            or self.group_size not in (16, 128)
+            or up_method.codec != PRQ3
+            or up_method.group_size not in (16, 128)
             or not self.prefix.endswith(".shared_experts.down_proj")
             or not up_method.prefix.endswith(".shared_experts.up_proj")
             or getattr(layer, "tp_size", 1) != 1
@@ -1709,18 +1878,25 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         if bind is None or factory is None or transform != "relu2_cuda_then_bf16_v1":
             return
         layer = bind()
-        if layer is None or type(getattr(layer, "quant_method", None)) is not ModelOptPrqLinearMethod:
+        if (
+            layer is None
+            or type(getattr(layer, "quant_method", None)) is not ModelOptPrqLinearMethod
+        ):
             return
         up = layer.quant_method.runtime
         down = self.runtime
         up_codec = "prq3_g16" if layer.quant_method.group_size == 16 else "prq3"
         down_codec = "prq3_g16" if self.group_size == 16 else "prq3"
         if (
-            not up.shared_prefill_capture or not down.shared_prefill_capture
-            or up.packed.codec != up_codec or down.packed.codec != down_codec
+            not up.shared_prefill_capture
+            or not down.shared_prefill_capture
+            or up.packed.codec != up_codec
+            or down.packed.codec != down_codec
             or (up.k, up.outputs, down.k, down.outputs) != (4096, 5376, 5376, 4096)
-            or up.device != down.device or not up._relu2_stream_ok()
-            or up.packed.w2s_alpha is not None or down.packed.w2s_alpha is not None
+            or up.device != down.device
+            or not up._relu2_stream_ok()
+            or up.packed.w2s_alpha is not None
+            or down.packed.w2s_alpha is not None
         ):
             return
         up_plan = up.plans[False]
@@ -1732,11 +1908,40 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 continue
             dummy = torch.zeros((rows, up.k), dtype=torch.bfloat16, device=up.device)
             up._run(dummy, None, False)
-            down_plan = down.plans[False] if rows in (2048, 4096) else down.prefill_relu2_roles[(rows, transform)]
+            down_plan = (
+                down.plans[False]
+                if rows in (2048, 4096)
+                else down.prefill_relu2_roles[(rows, transform)]
+            )
             pair = factory(up_plan, down_plan, rows)
             if pair is not None:
-                pairs[rows] = (pair, up_plan, down_plan, up.packed, down.packed,
-                               up.activation_scale, down.activation_scale)
+                pairs[rows] = (
+                    pair,
+                    up_plan,
+                    down_plan,
+                    up.packed,
+                    down.packed,
+                    up.activation_scale,
+                    down.activation_scale,
+                )
+        self._calibrated_shared_live_donor = None
+        bind_live = getattr(_preparation, "_bind_live_prq3_shared_packet", None)
+        if (
+            bind_live is not None
+            and 2048 in pairs
+            and up.capacity == down.capacity == 8192
+        ):
+            from vllm.v1.worker.workspace import (
+                current_workspace_manager,
+                is_workspace_manager_initialized,
+            )
+
+            pair = bind_live(pairs[2048][0], 8191)
+            if pair is not None and is_workspace_manager_initialized():
+                # The normal sizing pass may grow the borrowed arena. Its
+                # finalizers reprove all owners on the final locked identity.
+                current_workspace_manager().get_simultaneous(*pair.workspace_specs)
+                self._calibrated_shared_live_donor = (bind_live, pairs[2048])
         self._calibrated_shared_packets = pairs
 
     def try_apply_calibrated_shared_packet(self, layer, up_proj, x, act_fn):
@@ -1753,36 +1958,59 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
         prepared = getattr(self, "_calibrated_shared_packets", None)
         if (
-            not prepared or not is_workspace_manager_initialized()
-            or x.ndim != 2 or x.shape[1] != 4096 or x.dtype != torch.bfloat16
-            or not x.is_contiguous() or x.data_ptr() % 16
+            not prepared
+            or not is_workspace_manager_initialized()
+            or x.ndim != 2
+            or x.shape[1] != 4096
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.data_ptr() % 16
             or getattr(layer, "_prq_relu2_down_prefill", False) is not True
             or self._shared_packet_up_proj() is not up_proj
-            or type(getattr(up_proj, "quant_method", None)) is not ModelOptPrqLinearMethod
+            or type(getattr(up_proj, "quant_method", None))
+            is not ModelOptPrqLinearMethod
             or getattr(up_proj, "bias", None) is not None
             or getattr(layer, "bias", None) is not None
         ):
             return None
         rows = x.shape[0]
         selected = prepared.get(rows)
-        if selected is None:
+        donor = self._calibrated_shared_live_donor if selected is None else None
+        if selected is None and donor is None:
             return None
         up, down = up_proj.quant_method.runtime, self.runtime
         transform = "relu2_cuda_then_bf16_v1"
         if (
-            x.device != up.device or not pure_prefill_proven(rows) or _on_shared_experts_stream()
-            or not up._relu2_stream_ok() or not down._relu2_stream_ok()
+            x.device != up.device
+            or not pure_prefill_proven(rows)
+            or _on_shared_experts_stream()
+            or not up._relu2_stream_ok()
+            or not down._relu2_stream_ok()
             or self._shared_relu2_transform(act_fn) != transform
         ):
             return None
+        if donor is not None:
+            bind_live, (existing, *owners) = donor
+            pair = bind_live(existing, rows)
+            if pair is None:
+                return None
+            selected = (pair, *owners)
         pair, up_plan, down_plan, up_bank, down_bank, up_ag, down_ag = selected
-        down_transform = None if rows in (2048, 4096) else transform
-        current_down = down.plans[False] if down_transform is None else down.prefill_relu2_roles.get((rows, down_transform))
+        down_transform = None if pair.down.input_transform == "identity" else transform
+        current_down = (
+            down.plans[False]
+            if down_transform is None
+            else down.prefill_relu2_roles.get((rows, down_transform))
+        )
         if (
-            up.plans[False] is not up_plan or current_down is not down_plan
-            or up.packed is not up_bank or down.packed is not down_bank
-            or up.activation_scale is not up_ag or down.activation_scale is not down_ag
-            or up_plan.prepared is None or down_plan.prepared is None
+            up.plans[False] is not up_plan
+            or current_down is not down_plan
+            or up.packed is not up_bank
+            or down.packed is not down_bank
+            or up.activation_scale is not up_ag
+            or down.activation_scale is not down_ag
+            or up_plan.prepared is None
+            or down_plan.prepared is None
             or up_plan.prepared.state.resolve_rows(rows) is not pair.up
             or down_plan.prepared.state.resolve_rows(rows) is not pair.down
         ):
@@ -1792,35 +2020,61 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         arena = manager._current_workspaces[slot]
         specs = pair.workspace_specs
         required = sum(
-            ((math.prod(shape) * dtype.itemsize + _VIEW_ALIGNMENT - 1) // _VIEW_ALIGNMENT) * _VIEW_ALIGNMENT
+            (
+                (math.prod(shape) * dtype.itemsize + _VIEW_ALIGNMENT - 1)
+                // _VIEW_ALIGNMENT
+            )
+            * _VIEW_ALIGNMENT
             for shape, dtype in specs
         )
         retained = manager._retained[slot]
-        if arena is None or arena.numel() < required or (retained is not None and required > retained[1]):
+        if (
+            arena is None
+            or arena.numel() < required
+            or (retained is not None and required > retained[1])
+        ):
             return None
         capturing = torch.cuda.is_current_stream_capturing()
         if capturing:
             # The opaque PIECEWISE splitting op executes eagerly. Actual CUDA
             # capture still requires the ordinary NONE-mode prefill contract.
-            if not up._prefill_capture_selected(rows) or not down._prefill_capture_selected(rows):
+            if not up._prefill_capture_selected(
+                rows
+            ) or not down._prefill_capture_selected(rows):
                 return None
             # Reuse the same warmed plan/arena/launcher checks as each ordinary projection.
-            from flashinfer.experimental.bolt._lib.compile_plan import _RESIDENT_PROGRAMS
+            from flashinfer.experimental.bolt._lib.compile_plan import (
+                _RESIDENT_PROGRAMS,
+            )
 
-            key, = program_keys(pair.producer)
+            (key,) = program_keys(pair.producer)
             if key not in _RESIDENT_PROGRAMS:
                 return None
             up._prefill_capture_workspace(rows)
             down._prefill_capture_workspace(rows, transform=down_transform)
         workspace = manager.get_simultaneous(*specs)
-        if manager._current_workspaces[slot] is not arena or not manager.owns_current_storage(tuple(workspace)):
-            raise RuntimeError("calibrated Shared packet workspace changed during selection")
+        if manager._current_workspaces[
+            slot
+        ] is not arena or not manager.owns_current_storage(tuple(workspace)):
+            raise RuntimeError(
+                "calibrated Shared packet workspace changed during selection"
+            )
         out = prq_caller_outputs.shared_output(down_bank, workspace[2])
         if out is not None and rows == 4096 and pair.up.query.recipe == "prq3_g16":
             # The outer caller scope uses the Routed input. Validate the
             # actual Shared source, arena and original banks after binding.
-            reads = (x, *workspace, up_bank.values, up_bank.metadata, up_bank.weight_scale_2,
-                     down_bank.values, down_bank.metadata, down_bank.weight_scale_2, up_ag, down_ag)
+            reads = (
+                x,
+                *workspace,
+                up_bank.values,
+                up_bank.metadata,
+                up_bank.weight_scale_2,
+                down_bank.values,
+                down_bank.metadata,
+                down_bank.weight_scale_2,
+                up_ag,
+                down_ag,
+            )
             if any(prq_caller_outputs._overlap(out, value) for value in reads):
                 out = None
         if out is None:
@@ -1888,7 +2142,9 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         states = None
         if refresh:
             states = tuple(
-                runtime._prefill_capture_state(runtime.prefill_relu2_roles[(m, transform)])
+                runtime._prefill_capture_state(
+                    runtime.prefill_relu2_roles[(m, transform)]
+                )
                 for m in widths
             )
         for rows in widths:
@@ -1920,7 +2176,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                         packet_up_runtime.packed.codec == "prq3"
                         and runtime.packed.codec == "prq3_g16"
                         and packet_up_runtime.capacity == 8192
-                        and prefill_device_resource(packet_up_runtime.device) == (48, 48, 0)
+                        and prefill_device_resource(packet_up_runtime.device)
+                        == (48, 48, 0)
                     )
                 )
                 and packet_up_runtime.shared_prefill_capture
@@ -1931,10 +2188,16 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 capacity = min(runtime.capacity, packet_up_runtime.capacity)
                 middle_rows = tuple(m for m in (2048, 4096) if m <= capacity)
                 for rows in middle_rows:
-                    source = torch.zeros((rows, runtime.k), dtype=torch.bfloat16, device=runtime.device)
+                    source = torch.zeros(
+                        (rows, runtime.k), dtype=torch.bfloat16, device=runtime.device
+                    )
                     runtime._run(source, None, False)
                     if refresh:
-                        source = torch.zeros((rows, packet_up_runtime.k), dtype=torch.bfloat16, device=runtime.device)
+                        source = torch.zeros(
+                            (rows, packet_up_runtime.k),
+                            dtype=torch.bfloat16,
+                            device=runtime.device,
+                        )
                         packet_up_runtime._run(source, None, False)
         if not refresh:
             self._prepare_calibrated_shared_up((*widths, *middle_rows), transform)
@@ -1947,12 +2210,16 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 and runtime.capacity == 8192
             ):
                 for rows in self._native_shared_up_packet_middles:
-                    source = torch.zeros((rows, runtime.k), dtype=torch.bfloat16, device=runtime.device)
+                    source = torch.zeros(
+                        (rows, runtime.k), dtype=torch.bfloat16, device=runtime.device
+                    )
                     runtime._run(source, None, False)
                     self._warm_native_shared_up_packet(rows, transform, refresh=refresh)
         if refresh:
             after = tuple(
-                runtime._prefill_capture_state(runtime.prefill_relu2_roles[(m, transform)])
+                runtime._prefill_capture_state(
+                    runtime.prefill_relu2_roles[(m, transform)]
+                )
                 for m in widths
             )
             if states != after:
@@ -2010,17 +2277,31 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             or proof[5]() is not arena
             or runtime._prefill_tensor_signature(arena, scratch=True) != proof[6]
         ):
-            raise RuntimeError("shared PRQ3 startup proof became stale after finalizers")
+            raise RuntimeError(
+                "shared PRQ3 startup proof became stale after finalizers"
+            )
 
     def get_b12x_warmup_unit(self, layer, token_counts, output_dtype):
         if output_dtype != torch.bfloat16:
-            raise ValueError("shared PRQ3 startup requires BF16")
+            raise ValueError("shared PRQ startup requires BF16")
+        transformed = self._has_shared_relu2_startup()
+
+        def warm(*, refresh=False):
+            self.runtime.warm_identity_prefill()
+            if transformed:
+                self._warm_shared_relu2_startup(layer, refresh=refresh)
+
+        def validate():
+            self.runtime.validate_identity_prefill()
+            if transformed:
+                self._validate_shared_relu2_startup(layer)
+
         return B12xWarmupUnit(
-            name="PRQ3 shared Down",
+            name="PRQ shared",
             key=(type(self), id(self.runtime)),
-            compile=lambda: self._warm_shared_relu2_startup(layer),
-            finalize=lambda: self._warm_shared_relu2_startup(layer, refresh=True),
-            validate=lambda: self._validate_shared_relu2_startup(layer),
+            compile=warm,
+            finalize=lambda: warm(refresh=True),
+            validate=validate,
         )
 
     def select_relu2_input_transform(self, layer, x, act_fn) -> str | None:
@@ -2287,7 +2568,9 @@ class PrqMoERuntime:
         """Whether B12X has staged prefill kernels for these experts (SM12x)."""
         if torch.cuda.get_device_capability(self.device) not in ((12, 0), (12, 1)):
             return False
-        from flashinfer.experimental.bolt.moe.fused_moe._tuning import _prq2_staged_prefill_geometry
+        from flashinfer.experimental.bolt.moe.fused_moe._tuning import (
+            _prq2_staged_prefill_geometry,
+        )
 
         geometry = self.experts.plan.geometry
         return _prq2_staged_prefill_geometry(
@@ -2295,7 +2578,9 @@ class PrqMoERuntime:
         )
 
     def _prefill_chunk_limit(self, top_k: int) -> int:
-        from flashinfer.experimental.bolt.moe.fused_moe._impl import _dynamic_token_chunk_limit
+        from flashinfer.experimental.bolt.moe.fused_moe._impl import (
+            _dynamic_token_chunk_limit,
+        )
 
         geometry = self.experts.plan.geometry
         limit = _dynamic_token_chunk_limit(
@@ -2446,10 +2731,7 @@ class PrqMoERuntime:
         plan = self.decode_experts.plan
         source = plan.source
         if (
-            not (
-                self.small_group_n_major
-                or source.prq2_group_size == 128
-            )
+            not (self.small_group_n_major or source.prq2_group_size == 128)
             or self.hidden != 1024
             or self.layout.nonlinearity != "relu2"
             or source.prq_codec != "p2"
@@ -2521,7 +2803,10 @@ class PrqMoERuntime:
     def _prepare(
         self, x, topk_ids, topk_weights, decode: bool, *, allow_paired_exact=True
     ):
-        from flashinfer.experimental.bolt.preparation import PreparationSession, PreparedCall
+        from flashinfer.experimental.bolt.preparation import (
+            PreparationSession,
+            PreparedCall,
+        )
 
         moe = self.moe
         key, executions = self._execution_selection(
@@ -2977,17 +3262,24 @@ def _prq_moe_forward_out(
 
     norm_scope = nullcontext()
     if norm_up_ready is not None:
-        from vllm.model_executor.kernels.linear.nvfp4.b12x_prefill import received_norm_up_packet
+        from vllm.model_executor.kernels.linear.nvfp4.b12x_prefill import (
+            received_norm_up_packet,
+        )
 
-        norm_scope = received_norm_up_packet(layer, shared_experts_input, norm_up_work, norm_up_ready)
-    with norm_scope, caller_outputs(
-        layer,
-        hidden_states,
-        router_logits,
-        shared_experts_input,
-        input_ids,
-        out,
-        shared_out,
+        norm_scope = received_norm_up_packet(
+            layer, shared_experts_input, norm_up_work, norm_up_ready
+        )
+    with (
+        norm_scope,
+        caller_outputs(
+            layer,
+            hidden_states,
+            router_logits,
+            shared_experts_input,
+            input_ids,
+            out,
+            shared_out,
+        ),
     ):
         result = layer._forward_impl(
             hidden_states, router_logits, shared_experts_input, input_ids
@@ -3398,10 +3690,32 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         the workspace that the profile run sized (a load-time warm-up would be
         closed and prepared again when the profile run grows it)."""
         runtime = self.runtime
+        routed = runtime.routed_prefill
+        top_k = self.moe.experts_per_token
+        range_active = (
+            routed is not None
+            and runtime.prefill_rows > 0
+            and ordinary_prefill_device(runtime.device)
+        )
+
+        def finalize_range_owners():
+            from flashinfer.experimental.bolt.preparation._measurement import (
+                no_compilation,
+            )
+
+            # A later layer can grow the arena during the sizing pass.
+            # Rebind to the locked final arena without compiling fresh code.
+            with no_compilation():
+                runtime.warmup(top_k)
+
         return B12xWarmupUnit(
             name="PRQ routed experts",
             key=(type(self), id(runtime)),
-            compile=lambda: runtime.warmup(self.moe.experts_per_token),
+            compile=lambda: runtime.warmup(top_k),
+            finalize=finalize_range_owners if range_active else None,
+            validate=(lambda: routed.validate_range_warmup(top_k, runtime.prefill_rows))
+            if range_active
+            else None,
         )
 
     def apply(

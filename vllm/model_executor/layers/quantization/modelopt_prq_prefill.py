@@ -59,6 +59,10 @@ _G32_MIDDLE_FAMILIES = (
     (512, 2304, 32),
 )
 _PUBLIC_ROWS = (1024, 2048, 4096, 8192)
+_RETAINED_INTERVAL_BANDS = {
+    (256, 2304, 16): ((2049, 4095, ("retained_pad",)), (4097, 8191, ("retained_pad",))),
+    (512, 2304, 32): ((2049, 4095, ("retained_pad",)), (4097, 8191, ("retained_pad",))),
+}
 _TOP_K = 22
 _RETAINED_AUTO_RECIPE = object()
 _G32_LOCAL_ATOMIC_RECIPE = "g32_local_h_fp32_unordered_v1"
@@ -203,8 +207,12 @@ def retained_g16_packing_supported(
     ):
         return False
     try:
-        from flashinfer.experimental.bolt._lib import prq2_calibrated_retained as retained
-        from flashinfer.experimental.bolt.moe._shared.execution import PRQ2_N_MAJOR_A4_GROUP_SIZES
+        from flashinfer.experimental.bolt._lib import (
+            prq2_calibrated_retained as retained,
+        )
+        from flashinfer.experimental.bolt.moe._shared.execution import (
+            PRQ2_N_MAJOR_A4_GROUP_SIZES,
+        )
     except ImportError:
         return False
     return (
@@ -259,7 +267,9 @@ class PrqRoutedPrefill:
         self._nonfused_middle_geometries = ((256, 1024, 2304),)
         if calibration is not None:
             try:
-                from flashinfer.experimental.bolt.moe.nemotron_h_prefill import plan_calibrated_routed_prefill
+                from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
+                    plan_calibrated_routed_prefill,
+                )
             except ImportError:
                 pass
             else:
@@ -362,7 +372,9 @@ class PrqRoutedPrefill:
                     CalibratedPrefillUnsupported,
                     prepare_calibrated_routed_view,
                 )
-                from flashinfer.experimental.bolt.preparation.device import detect_device
+                from flashinfer.experimental.bolt.preparation.device import (
+                    detect_device,
+                )
             except ImportError:
                 self._view_checked = True
                 return None
@@ -454,7 +466,9 @@ class PrqRoutedPrefill:
         if rows != 1024 or top_k != 22:
             return False
         import torch
-        from flashinfer.experimental.bolt.moe.nemotron_h_prefill import plan_calibrated_routed_prefill
+        from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
+            plan_calibrated_routed_prefill,
+        )
 
         if torch.are_deterministic_algorithms_enabled() or not getattr(
             plan_calibrated_routed_prefill, "supports_paired_atomic_w1", False
@@ -656,7 +670,9 @@ class PrqRoutedPrefill:
             )
 
     def _calibrated_plan(self, rows: int, top_k: int):
-        from flashinfer.experimental.bolt.moe.nemotron_h_prefill import plan_calibrated_routed_prefill
+        from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
+            plan_calibrated_routed_prefill,
+        )
 
         row = self._is_row()
         plan = plan_calibrated_routed_prefill(
@@ -718,7 +734,9 @@ class PrqRoutedPrefill:
         ):
             return None  # outside_public_exact_routed_scope
         try:
-            from flashinfer.experimental.bolt.moe.nemotron_h_prefill.api import _prefill_sm_budget
+            from flashinfer.experimental.bolt.moe.nemotron_h_prefill.api import (
+                _prefill_sm_budget,
+            )
         except ImportError:
             return None  # no_prefill_api
         budget = _prefill_sm_budget(runtime.device)
@@ -818,7 +836,10 @@ class PrqRoutedPrefill:
         return key, lambda: self._public_plan(rows, top_k, *mode)
 
     def _prepare(self, key, make_plan, x, topk_ids, topk_weights):
-        from flashinfer.experimental.bolt.preparation import PreparationSession, PreparedCall
+        from flashinfer.experimental.bolt.preparation import (
+            PreparationSession,
+            PreparedCall,
+        )
 
         from vllm.model_executor.layers.quantization import modelopt_prq as prq
 
@@ -923,7 +944,9 @@ class PrqRoutedPrefill:
             or not ordinary_prefill_device(self.runtime.device)
         ):
             return None
-        from flashinfer.experimental.bolt._lib import prq2_calibrated_retained as retained
+        from flashinfer.experimental.bolt._lib import (
+            prq2_calibrated_retained as retained,
+        )
 
         if getattr(retained, "G32_ATOMIC_API_CONTRACT", None) != _G32_LOCAL_ATOMIC_API:
             return None
@@ -939,7 +962,9 @@ class PrqRoutedPrefill:
         return rows, numerical_recipe
 
     def _prepare_retained(self, rows, *, numerical_recipe=_RETAINED_AUTO_RECIPE):
-        from flashinfer.experimental.bolt._lib import prq2_calibrated_retained as retained
+        from flashinfer.experimental.bolt._lib import (
+            prq2_calibrated_retained as retained,
+        )
 
         from vllm.model_executor.layers.quantization import modelopt_prq as prq
 
@@ -1023,6 +1048,8 @@ class PrqRoutedPrefill:
         *,
         capturing,
         numerical_recipe=_RETAINED_AUTO_RECIPE,
+        output=None,
+        allow_caller_output=True,
     ):
         rows = x.shape[0]
         if numerical_recipe is _RETAINED_AUTO_RECIPE:
@@ -1047,8 +1074,9 @@ class PrqRoutedPrefill:
 
         # Both destinations are independent of reusable activation scratch;
         # the existing leaf validates out against weights, inputs and scratch.
-        output = routed_output(self.runtime, x)
-        if output is not None and rows in (2048, 4096):
+        if output is None and allow_caller_output:
+            output = routed_output(self.runtime, x)
+        if output is not None and allow_caller_output and rows in (2048, 4096):
             from vllm.model_executor.layers.quantization.utils.prq_caller_outputs import (
                 _overlap,
             )
@@ -1059,17 +1087,383 @@ class PrqRoutedPrefill:
             output = torch.empty_like(x)
         return entry[0].run(x, topk_ids, topk_weights, out=output)
 
+    def _retained_interval_strategy(self, rows, x, ids):
+        """Choose a qualified interval using only the current prepared lane."""
+        family = self.retained_g32_family
+        if family is None and getattr(self.runtime, "calibrated_retained_g16", False):
+            family = (256, 2304, 16)
+        ranges = _RETAINED_INTERVAL_BANDS.get(family, ())
+        active = next((modes for low, high, modes in ranges if low <= rows <= high), ())
+        if not active:
+            return None
+        choices = {
+            strategy[0]: strategy
+            for strategy in self._retained_range_strategies(rows, ids.shape[1])
+        }
+        for mode in active:
+            strategy = choices.get(mode)
+            if strategy is None:
+                continue
+            _, prefix, tail = strategy
+            anchors = (prefix, tail) if mode == "retained_pair" else (prefix,)
+            if 1024 in anchors:
+                continue  # Nonanchor rules use the proved ordered carriers.
+            if not all(self._retained_interval_ready(cap) for cap in anchors):
+                continue
+            if mode == "retained_prefix":
+                key, executions = self.runtime._execution_selection(
+                    x[prefix:],
+                    ids[prefix:],
+                    tail <= self.runtime.decode_capacity,
+                )
+                entry = executions.get(key)
+                if (
+                    entry is None
+                    or entry[0].state == "CLOSED"
+                    or entry[1].prepared is None
+                    or entry[1].prepared.closed
+                    or not self.runtime._scratch_current(entry[2], capture=True)
+                ):
+                    continue
+            return strategy
+        return None
+
+    def _retained_interval_ready(self, capacity):
+        mode = self._retained_numerical_recipe(capacity)
+        entry = self._retained_executions.get(self._retained_key(capacity, mode))
+        return (
+            entry is not None
+            and not entry[0].closed
+            and self.runtime._scratch_current(entry[1], capture=True)
+        )
+
+    def _retained_range_strategies(self, rows, top_k):
+        """Enumerate retained-image controls for a proven pure-prefill interval."""
+        if type(rows) is not int or not 129 <= rows <= 8192 or rows in _PUBLIC_ROWS:
+            return ()
+        atomic_g16 = getattr(self.runtime, "calibrated_retained_g16", False)
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        anchors = tuple(
+            anchor
+            for anchor in _PUBLIC_ROWS
+            if self._retained_selected(anchor, top_k)
+            and not (atomic_g16 and deterministic and anchor == 1024)
+        )
+        if not anchors:
+            return ()
+        upper = next((anchor for anchor in anchors if anchor > rows), None)
+        lower = next((anchor for anchor in reversed(anchors) if anchor < rows), None)
+        choices = []
+        if upper is not None:
+            choices.append(("retained_pad", upper, 0))
+        if lower is not None:
+            choices.append(("retained_prefix", lower, rows - lower))
+            tail = next((anchor for anchor in anchors if anchor >= rows - lower), None)
+            if tail is not None and rows - lower > self.runtime.decode_capacity:
+                choices.append(("retained_pair", lower, tail))
+        return tuple(choices)
+
+    def _run_retained_padded(self, capacity, x, topk_weights, topk_ids, *, capturing):
+        rows, top_k = topk_ids.shape
+        padding = capacity - rows
+        if not padding:
+            return self._run_retained(
+                x,
+                topk_weights,
+                topk_ids,
+                capturing=capturing,
+                allow_caller_output=False,
+            )
+        assert padding > 0 and self._retained_selected(capacity, top_k)
+        # The retained W4A16 histogram, sort and ordered SUM all skip invalid
+        # expert IDs. Cap-shaped routing uses the fuser's original sentinel.
+        padded_x = torch.cat((x, x.new_zeros((padding, x.shape[1]))))
+        padded_weights = torch.cat(
+            (topk_weights, topk_weights.new_zeros((padding, top_k)))
+        )
+        padded_ids = torch.cat((topk_ids, topk_ids.new_full((padding, top_k), -1)))
+        return self._run_retained(
+            padded_x,
+            padded_weights,
+            padded_ids,
+            capturing=capturing,
+            allow_caller_output=False,
+        )[:rows]
+
+    def _run_retained_range(self, strategy, x, topk_weights, topk_ids, *, capturing):
+        rows, top_k = topk_ids.shape
+        if not pure_prefill_proven(
+            rows
+        ) or strategy not in self._retained_range_strategies(rows, top_k):
+            return None
+        mode, prefix, tail = strategy
+        if mode == "retained_pad":
+            return self._run_retained_padded(
+                prefix, x, topk_weights, topk_ids, capturing=capturing
+            )
+        if mode == "retained_pair":
+            # The two retained invocations share a serial workspace and write
+            # separate outputs before assembling the actual logical extent.
+            leading = self._run_retained(
+                x[:prefix],
+                topk_weights[:prefix],
+                topk_ids[:prefix],
+                capturing=capturing,
+                allow_caller_output=False,
+            )
+            trailing = self._run_retained_padded(
+                tail,
+                x[prefix:],
+                topk_weights[prefix:],
+                topk_ids[prefix:],
+                capturing=capturing,
+            )
+            return torch.cat((leading, trailing))
+        assert mode == "retained_prefix" and tail == x.shape[0] - prefix
+        output = torch.empty_like(x)
+        self._run_retained(
+            x[:prefix],
+            topk_weights[:prefix],
+            topk_ids[:prefix],
+            capturing=capturing,
+            output=output[:prefix],
+            allow_caller_output=False,
+        )
+        self._run_prepared_short(
+            x[prefix:],
+            topk_weights[prefix:],
+            topk_ids[prefix:],
+            capturing=capturing,
+            decode=tail <= self.runtime.decode_capacity,
+            output=output[prefix:],
+        )
+        return output
+
+    def _select_live_range(self, rows, top_k):
+        """Bind real pure-prefill rows to a separately prepared capacity."""
+        if (
+            type(rows) is not int
+            or not 129 <= rows <= 8192
+            or top_k != _TOP_K
+            or self.calibration is None
+            or self.retained_g32_family is not None
+            or getattr(self.runtime, "calibrated_retained_g16", False)
+            or not ordinary_prefill_device(self.runtime.device)
+        ):
+            return None
+        nmajor = self._nmajor_geometry()
+        row_format = self.row_format() if self._is_row() else None
+        if not nmajor and not (row_format and row_format.startswith("p1_dual32_")):
+            return None
+        view = self.view()
+        if view is None:
+            return None
+
+        from flashinfer.experimental.bolt.moe.nemotron_h_prefill import (
+            plan_calibrated_routed_prefill,
+        )
+        from flashinfer.experimental.bolt.moe.nemotron_h_prefill._row_policy import (
+            calibrated_nonfused_live_policy,
+        )
+
+        experts, hidden, intermediate = self._geometry()
+        if nmajor:
+            capacity = next(
+                (
+                    cap
+                    for cap in _PUBLIC_ROWS
+                    if calibrated_nonfused_live_policy(
+                        rows,
+                        cap,
+                        experts=experts,
+                        hidden=hidden,
+                        intermediate=intermediate,
+                        top_k=top_k,
+                    )
+                    is not None
+                ),
+                None,
+            )
+            role = "calibrated_nmajor_nonfused_live"
+        else:
+            capacity = next((cap for cap in _PUBLIC_ROWS if rows <= cap), None)
+            role = "calibrated_row_paired_live"
+        if capacity is None:
+            return None
+
+        def make_plan():
+            plan = plan_calibrated_routed_prefill(
+                view,
+                rows=capacity,
+                top_k=top_k,
+                routed_gain=1.0,
+                routed_sm_budget=48,
+                selected=True,
+                device_identity=self._identity,
+                fused_large=False,
+            )
+            if nmajor and (
+                not plan.override.prq2_prefill_calibrated_nonfused
+                or plan.override.prq2_prefill_calibrated_fused
+                or plan.query.num_tokens != capacity
+            ):
+                raise RuntimeError(
+                    "Live N-major owner requires its original ordered nonfused tactic"
+                )
+            return plan
+
+        return (capacity, top_k, role, id(view)), make_plan
+
+    def _run_prepared_short(
+        self, x, topk_weights, topk_ids, *, capturing, decode, output=None
+    ):
+        """Bind the selected short recipe to these validated pure-prefill rows."""
+        runtime = self.runtime
+        if capturing:
+            key, executions = runtime._execution_selection(x, topk_ids, decode)
+            entry = executions.get(key)
+            if entry is None or not runtime._scratch_current(entry[2], capture=True):
+                raise RuntimeError(
+                    "Pure-prefill short capture requires a current warmed owner"
+                )
+        else:
+            entry = runtime._prepare(x, topk_ids, topk_weights, decode)
+        session, execution, scratch = entry
+        if (
+            session.state == "CLOSED"
+            or execution.prepared is None
+            or execution.prepared.closed
+        ):
+            raise RuntimeError("Pure-prefill short owner was released")
+        if output is None:
+            output = torch.empty_like(x)
+        with session.capture() if capturing else nullcontext():
+            binding = runtime.moe.bind(
+                execution,
+                a=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                output=output,
+                scratch=scratch,
+            )
+            runtime.moe.run(binding=binding)
+        return output
+
+    def _fused_boundary(self, rows, top_k):
+        """Choose a practical neighbor of a genuine fused anchor."""
+        if (
+            top_k != _TOP_K
+            or self.calibration is None
+            or self.retained_g32_family is not None
+            or not ordinary_prefill_device(self.runtime.device)
+            or not self._nmajor_geometry()
+        ):
+            return None
+        for anchor in _PUBLIC_ROWS:
+            distance = rows - anchor
+            if -32 <= distance < 0 and self._large_fused(anchor, top_k):
+                return "padded_prefix", anchor
+            if 0 < distance <= min(
+                32, self.runtime.decode_capacity
+            ) and self._large_fused(anchor, top_k):
+                return "prefix_a16_tail", anchor
+        return None
+
+    def _run_fused_boundary(self, boundary, x, topk_weights, topk_ids, *, capturing):
+        """Use a private binding inside the already-proven host prefill call."""
+        mode, anchor = boundary
+        rows, top_k = x.shape[0], topk_ids.shape[1]
+        selected = self._select(anchor, top_k)
+        assert selected is not None
+        if mode == "padded_prefix":
+            padding = anchor - rows
+            # Finite zero hidden/weights and distinct legal local IDs. These
+            # tokens have no effect on another token's ordered reduction.
+            dummy_ids = torch.arange(
+                top_k, dtype=topk_ids.dtype, device=topk_ids.device
+            )
+            base = self._run_selected_slice(
+                selected,
+                torch.cat((x, x.new_zeros((padding, x.shape[1])))),
+                torch.cat((topk_weights, topk_weights.new_zeros((padding, top_k)))),
+                torch.cat((topk_ids, dummy_ids.expand(padding, top_k))),
+                capturing=capturing,
+                allow_caller_output=False,
+            )
+            return base[:rows]
+        assert mode == "prefix_a16_tail"
+        output = torch.empty_like(x)
+        self._run_selected_slice(
+            selected,
+            x[:anchor],
+            topk_weights[:anchor],
+            topk_ids[:anchor],
+            capturing=capturing,
+            allow_caller_output=False,
+            output=output[:anchor],
+        )
+        self._run_prepared_short(
+            x[anchor:],
+            topk_weights[anchor:],
+            topk_ids[anchor:],
+            capturing=capturing,
+            decode=True,
+            output=output[anchor:],
+        )
+        return output
+
     def __call__(self, x, topk_weights, topk_ids) -> torch.Tensor | None:
         """Output of a selected role, or None for the ordinary path."""
         rows, top_k = x.shape[0], topk_ids.shape[1]
         capturing = torch.cuda.is_current_stream_capturing()
-        if rows not in _PUBLIC_ROWS or not pure_prefill_proven(rows):
+        if not pure_prefill_proven(rows):
             return None
-        if self._retained_selected(rows, top_k):
+        if rows in _PUBLIC_ROWS and self._retained_selected(rows, top_k):
             return self._run_retained(x, topk_weights, topk_ids, capturing=capturing)
-        selected = self._select(rows, top_k)
+        if rows not in _PUBLIC_ROWS:
+            interval = self._retained_interval_strategy(rows, x, topk_ids)
+            if interval is not None:
+                return self._run_retained_range(
+                    interval, x, topk_weights, topk_ids, capturing=capturing
+                )
+        selected = self._select(rows, top_k) if rows in _PUBLIC_ROWS else None
+        if selected is None:
+            if (
+                1 <= rows <= 128
+                and top_k == _TOP_K
+                and ordinary_prefill_device(self.runtime.device)
+            ):
+                return self._run_prepared_short(
+                    x,
+                    topk_weights,
+                    topk_ids,
+                    capturing=capturing,
+                    decode=rows <= self.runtime.decode_capacity,
+                )
+            boundary = self._fused_boundary(rows, top_k)
+            if boundary is not None:
+                return self._run_fused_boundary(
+                    boundary, x, topk_weights, topk_ids, capturing=capturing
+                )
+            selected = self._select_live_range(rows, top_k)
         if selected is None:
             return None
+        return self._run_selected_slice(
+            selected, x, topk_weights, topk_ids, capturing=capturing
+        )
+
+    def _run_selected_slice(
+        self,
+        selected,
+        x,
+        topk_weights,
+        topk_ids,
+        *,
+        capturing,
+        allow_caller_output=True,
+        output=None,
+    ):
+        rows, top_k = x.shape[0], topk_ids.shape[1]
         if capturing:
             entry = self._executions.get(selected[0])
             if entry is None or not self.runtime._scratch_current(
@@ -1086,9 +1480,10 @@ class PrqRoutedPrefill:
                 *selected, x, topk_ids, topk_weights
             )
         with session.capture() if capturing else nullcontext():
-            output = None
             if (
-                rows in (1024, 2048, 4096, 8192)
+                output is None
+                and allow_caller_output
+                and rows in (1024, 2048, 4096, 8192)
                 and top_k == 22
                 and (
                     (self._geometry(), selected[0][2])
@@ -1104,8 +1499,14 @@ class PrqRoutedPrefill:
                         ((448, 1024, 2560), "calibrated_nmajor_e448_i2560_drain_v1"),
                     )
                     or (
-                        rows in (1024, 8192) and self._geometry() == (256, 1024, 1536)
-                        and selected[0][2] == "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50"
+                        self._geometry() == (256, 1024, 1536)
+                        and selected[0][2]
+                        == "calibrated_row_a4_p1_dual32_raw_e256_i1536_v50"
+                    )
+                    or (
+                        self._geometry() == (384, 1024, 2048)
+                        and selected[0][2]
+                        == "calibrated_row_a4_p1_dual32_raw_e384_i2048_v50"
                     )
                     or (
                         rows == 8192
@@ -1144,6 +1545,13 @@ class PrqRoutedPrefill:
         """Prepare the selected roles of reachable row counts during the b12x
         warm-up, so serving neither compiles nor grows the workspace. The
         largest row count goes first so later ones fit its workspace."""
+        seen = set()
+        for rows in self._live_warmup_rows(max_rows):
+            selected = self._select_live_range(rows, top_k)
+            if selected is not None and selected[0] not in seen:
+                seen.add(selected[0])
+                x, weights, ids = self.runtime._inputs(rows, top_k)
+                self._prepare(*selected, x, ids, weights)
         for rows in reversed(_PUBLIC_ROWS):
             if rows > max_rows:
                 continue
@@ -1161,6 +1569,92 @@ class PrqRoutedPrefill:
             if selected is not None:
                 x, weights, ids = self.runtime._inputs(rows, top_k)
                 self._prepare(*selected, x, ids, weights)
+
+        self._warm_pure_a16_tails(top_k, max_rows)
+
+    @staticmethod
+    def _live_warmup_rows(max_rows):
+        return sorted(
+            (
+                rows
+                for rows in {129, 1025, 2049, 4097, min(max_rows, 8191)}
+                if 129 <= rows <= max_rows
+            ),
+            reverse=True,
+        )
+
+    def _validate_prepared_range_owner(self, entry):
+        if (
+            entry is None
+            or entry[0].state == "CLOSED"
+            or entry[1].prepared is None
+            or entry[1].prepared.closed
+            or not self.runtime._scratch_current(entry[2], capture=True)
+        ):
+            raise RuntimeError(
+                "Pure prefill is missing a prepared owner on the final workspace"
+            )
+
+    def validate_range_warmup(self, top_k, max_rows):
+        """Check cold first-capture ownership after every layer has been sized."""
+        runtime = self.runtime
+        for rows in self._live_warmup_rows(max_rows):
+            selected = self._select_live_range(rows, top_k)
+            if selected is not None:
+                self._validate_prepared_range_owner(self._executions.get(selected[0]))
+        for rows in _PUBLIC_ROWS:
+            if rows > max_rows:
+                continue
+            if self._retained_selected(rows, top_k):
+                recipe = self._retained_numerical_recipe(rows)
+                for mode in (None,) if recipe is None else (None, recipe):
+                    entry = self._retained_executions.get(
+                        self._retained_key(rows, mode)
+                    )
+                    if entry is None or not runtime._scratch_current(
+                        entry[1], capture=True
+                    ):
+                        raise RuntimeError(
+                            "Pure prefill is missing its retained owner on the final workspace"
+                        )
+                    self._validate_retained_entry(entry, rows, numerical_recipe=mode)
+            else:
+                selected = self._select(rows, top_k)
+                if selected is not None:
+                    self._validate_prepared_range_owner(
+                        self._executions.get(selected[0])
+                    )
+        for key, executions, _ in self._pure_a16_tail_keys(top_k, max_rows):
+            self._validate_prepared_range_owner(executions.get(key))
+        if runtime.decode_capacity < min(128, max_rows):
+            x, _, ids = runtime._inputs(1, top_k)
+            key, executions = runtime._execution_selection(x, ids, False)
+            self._validate_prepared_range_owner(executions.get(key))
+        if (
+            getattr(runtime, "calibrated_retained_g16", False)
+            or getattr(runtime, "staged_n_major_g32", False)
+        ) and max_rows >= 129:
+            first = runtime._inputs(129, top_k)
+            key, executions = runtime._execution_selection(first[0], first[2], False)
+            self._validate_prepared_range_owner(executions.get(key))
+
+    def _pure_a16_tail_keys(self, top_k, max_rows):
+        runtime = self.runtime
+        limit = min(128, runtime.decode_capacity, max_rows)
+        if limit < 1 or top_k != _TOP_K or not ordinary_prefill_device(runtime.device):
+            return
+        x, weights, ids = runtime._inputs(limit, top_k)
+        seen = set()
+        for rows in range(1, limit + 1):
+            key, executions = runtime._execution_selection(x[:rows], ids[:rows], True)
+            identity = (id(executions), key)
+            if identity not in seen:
+                seen.add(identity)
+                yield key, executions, (x[:rows], ids[:rows], weights[:rows])
+
+    def _warm_pure_a16_tails(self, top_k, max_rows):
+        for _, _, operands in self._pure_a16_tail_keys(top_k, max_rows):
+            self.runtime._prepare(*operands, True)
 
     def drop_stale(self) -> None:
         rebind = []
@@ -1247,7 +1741,9 @@ def make_retained_g32_prefill(runtime, prefix, input_scales):
     if layer is None or not f".{prefix}".endswith(f".layers.{layer}.mixer.experts"):
         return None
     try:
-        from flashinfer.experimental.bolt._lib import prq2_calibrated_retained as retained
+        from flashinfer.experimental.bolt._lib import (
+            prq2_calibrated_retained as retained,
+        )
     except ImportError:
         return None
     if (

@@ -2,7 +2,6 @@
 """Model-local Q8 output join with explicit compiled per-step dispatch."""
 
 import torch
-import vllm.forward_context as _context
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import (
     modelopt_block_quant_prefill as _support,
@@ -14,13 +13,6 @@ class Q8LatentOutputLinear(ReplicatedLinear):
     def accumulates_residual(self):
         if torch.compiler.is_compiling():
             return getattr(self, "_b12x_q8_output_join_compiled_capable", False)
-        if not _context.is_forward_context_available():
-            return False
-        rows = getattr(
-            _context.get_forward_context().host_token_partition, "logical_rows", None
-        )
-        if type(rows) is not int or rows not in _support._Q8_OUTPUT_JOIN_ROWS:
-            return False
         return _support.q8_latent_output_join_enabled(self)
 
     def forward(self, x, residual=None):
