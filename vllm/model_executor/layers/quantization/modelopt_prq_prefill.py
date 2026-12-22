@@ -21,8 +21,9 @@ the model runner proves to be pure prefill (`HostTokenPartition`):
 - no calibration: the public tactics of a raw P2/G128 N-major bank with unit
   globals (1024 to 8192 rows, 40 or 48 SMs).
 
-The private BOLT_PREFILL_PAIRED_P1_MIDROWS=1 switch also selects the paired
-E256/I1280 and E256/I2048 P1 roles at 2048 and 4096 rows on ordinary48.
+The paired E256/I1280 and E256/I2048 P1 roles also select 2048 and 4096
+rows by default on ordinary48. BOLT_PREFILL_PAIRED_P1_MIDROWS=0 opts out
+of these two middle row counts.
 Every other call returns None and runs the ordinary `PrqMoERuntime` path.
 """
 
@@ -355,7 +356,9 @@ class PrqRoutedPrefill:
                         if supports_nonfused_rows(*geometry, rows)
                     )
                     self._nonfused_middle_geometries = (geometry,)
-        self._paired_p1_midrows = os.getenv("BOLT_PREFILL_PAIRED_P1_MIDROWS") == "1"
+        self._paired_p1_midrows = (
+            os.getenv("BOLT_PREFILL_PAIRED_P1_MIDROWS", "1") == "1"
+        )
 
     # ------------------------------------------------------------------
     # Calibrated roles.
