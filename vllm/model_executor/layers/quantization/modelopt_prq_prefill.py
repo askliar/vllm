@@ -63,6 +63,8 @@ _G32_MIDDLE_FAMILIES = (
 _PUBLIC_ROWS = (1024, 2048, 4096, 8192)
 _RETAINED_INTERVAL_BANDS = {
     (256, 2304, 16): ((2049, 4095, ("retained_pad",)), (4097, 8191, ("retained_pad",))),
+    (384, 2304, 32): ((2049, 4095, ("retained_pad",)), (4097, 8191, ("retained_pad",))),
+    (448, 2304, 32): ((2049, 4095, ("retained_pad",)), (4097, 8191, ("retained_pad",))),
     (512, 2304, 32): ((2049, 4095, ("retained_pad",)), (4097, 8191, ("retained_pad",))),
 }
 _TOP_K = 22
