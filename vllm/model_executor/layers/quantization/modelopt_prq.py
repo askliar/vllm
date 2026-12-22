@@ -46,6 +46,12 @@ from vllm.model_executor.layers.quantization.modelopt_prq_prefill import (
     pure_prefill_proven,
     retained_g16_packing_supported,
 )
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    HostTokenPartition,
+    active_mixed_moe_rows,
+    ordinary_moe_short_a16,
+    preparing_mixed_decode_rows,
+)
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.platforms import current_platform
@@ -68,6 +74,7 @@ _PRQ_SPLITTING_OPS = (
 # Routed prefill chunks in this token range run the B12X staged kernels. Up to
 # 128 tokens the fused A4 loop is bitwise equal to them and faster on GB10.
 _STAGED_PREFILL_TOKENS = (129, 131072)
+_PREPARED_SHORT_A16_ROWS = 128
 # (Group size, experts, intermediate width) -> (route rows, K128 stages).
 _WIDE_TILED_A16_TACTICS = {
     (32, 320, 2048): (16, 4),
@@ -443,10 +450,25 @@ def _decode_rows(rows: int, decode_query: int, single_request: bool = False) -> 
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import get_forward_context, is_forward_context_available
 
+    if preparing_mixed_decode_rows(rows, decode_query):
+        return rows
     if not is_forward_context_available():
         return 0
     context = get_forward_context()
-    if context.cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+    if context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
+        return rows
+    scoped = active_mixed_moe_rows(rows)
+    if scoped is not None and scoped.decode_query == decode_query:
+        return scoped.decode_rows
+    proof = context.host_token_partition
+    if (
+        isinstance(proof, HostTokenPartition)
+        and proof.ordinary_moe_decode_rows == 0
+        and 129 <= rows == proof.logical_rows == proof.physical_rows
+        and proof.decode_query == decode_query
+    ):
+        return 0
+    if (
         context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
         and torch.cuda.is_available()
         and torch.cuda.is_current_stream_capturing()
@@ -832,6 +854,10 @@ class PrqLinearRuntime:
             )
         self._prefill_capture_warmed: dict[int | tuple[int, str], tuple] = {}
         self.prefill_sf_streams: dict[tuple, tuple] = {}
+        self.ordinary_short_a16_shared = False
+        self.ordinary_short_a16_plan = None
+        self.ordinary_short_a16_workspace = None
+        self.ordinary_short_a16_bytes = 0
         # Calibrated shared ReLU2 Down (K5376, N4096): pure-prefill
         # 1K/8K rows may take the raw Up output (B12X `_input_transform`).
         self.prefill_relu2 = prefill_relu2
@@ -1126,6 +1152,13 @@ class PrqLinearRuntime:
             raise RuntimeError(
                 "shared A4 capture requires an admitted prepared row owner"
             )
+        if (
+            transform is None
+            and type(key) is int
+            and key not in self._prefill_capture_warmed
+            and self._prefill_capture_selected(rows)
+        ):
+            key = self._identity_capacity_key(rows) or key
         plan = self.plans[False] if transform is None else self.prefill_relu2_roles[key]
         return self._workspace_from_capture_proof(key, plan)
 
@@ -1216,6 +1249,73 @@ class PrqLinearRuntime:
                 x.shape[0], options.get("workspace"), startup=_startup_identity
             )
         return result
+
+    def warm_ordinary_short_a16(self):
+        if not self.ordinary_short_a16_shared or not self._relu2_stream_ok():
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Short Shared A16 must be prepared before graph capture")
+        plan = self.ordinary_short_a16_plan
+        rows = _PREPARED_SHORT_A16_ROWS
+        if plan is None:
+            variants = self.plans[True].variants
+            query = variants[max(variants)].query
+            if query.activation_mode != "a16" or query.expected_m is not None:
+                raise RuntimeError(
+                    "Short Shared A16 requires the loaded capacity recipe"
+                )
+            with torch.accelerator.device_index(self.device.index):
+                plan = self.api.plan_regimes(replace(query, num_tokens=rows))
+                self.ordinary_short_a16_bytes = self.api.workspace_size(plan)
+            self.ordinary_short_a16_plan = plan
+        if self.ordinary_short_a16_bytes:
+            self.ordinary_short_a16_workspace = _workspace_views(
+                (((self.ordinary_short_a16_bytes,), torch.uint8),),
+                self.device,
+            )[0]
+        source = torch.zeros((rows, self.k), dtype=torch.bfloat16, device=self.device)
+        self._run_ordinary_short_a16(
+            source, None, source.new_empty((rows, self.outputs))
+        )
+
+    def _run_ordinary_short_a16(self, source, bias, target):
+        plan = self.ordinary_short_a16_plan
+        if plan is None:
+            raise RuntimeError("Short Shared A16 requires a warmed capacity owner")
+        self.validate_ordinary_short_a16()
+        workspace = self.ordinary_short_a16_workspace
+        if self.ordinary_short_a16_bytes:
+            workspace = _workspace_views(
+                (((self.ordinary_short_a16_bytes,), torch.uint8),),
+                self.device,
+            )[0]
+        return self.api.mm(
+            source,
+            self.packed,
+            target,
+            plan=plan,
+            bias=bias,
+            workspace=workspace,
+            required_mode="a16",
+        )
+
+    def validate_ordinary_short_a16(self):
+        if not self.ordinary_short_a16_shared or not self._relu2_stream_ok():
+            return
+        from vllm.v1.worker.workspace import (
+            current_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+
+        if self.ordinary_short_a16_plan is None:
+            raise RuntimeError("Short Shared A16 capacity was not prepared")
+        if self.ordinary_short_a16_bytes and is_workspace_manager_initialized():
+            workspace = self.ordinary_short_a16_workspace
+            if (
+                workspace is None
+                or not current_workspace_manager().owns_current_storage((workspace,))
+            ):
+                raise RuntimeError("Short Shared A16 found stale workspace")
 
     def warm_identity_prefill(self):
         if not self.shared_prefill_capture or not self._relu2_stream_ok():
@@ -1336,6 +1436,22 @@ class PrqLinearRuntime:
             raise ValueError("PRQ dense execution requires BF16 [..., K] input")
         rows = x.numel() // self.k
         capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+        if (
+            not warmup
+            and self.ordinary_short_a16_shared
+            and rows <= _PREPARED_SHORT_A16_ROWS
+            and ordinary_moe_short_a16(rows)
+            and self._relu2_stream_ok()
+        ):
+            if out is None:
+                out = x.new_empty((*x.shape[:-1], self.outputs))
+            source = _aligned_contiguous(x.reshape(-1, self.k))
+            target = out.view(rows, self.outputs)
+            if rows in self.graph_sizes and rows in self.warmed:
+                self._run(source, bias, True, target)
+            else:
+                self._run_ordinary_short_a16(source, bias, target)
+            return out
         raw_prefill = not warmup and self._raw_prefill_selected(rows)
         prefill_capture = (
             capturing and raw_prefill and self._prefill_capture_selected(rows)
@@ -1597,6 +1713,15 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             and self.runtime.packed.weight_scale_2 is not None
         ):
             self.runtime.prepare_mamba_z_decode_plans()
+        self.runtime.ordinary_short_a16_shared = (
+            config.speculative_config is None
+            and self.prefix.endswith(
+                (".shared_experts.up_proj", ".shared_experts.down_proj")
+            )
+            and (self.runtime.k, self.runtime.outputs) in ((4096, 5376), (5376, 4096))
+            and getattr(layer, "tp_size", None) == 1
+            and getattr(layer, "bias", None) is None
+        )
         # The packed weight owns the storage; drop the loader parameters.
         del layer.weight, layer.weight_scale
         layer.register_buffer("prq2_seed_pairs", self.runtime.packed.values)
@@ -1623,7 +1748,11 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 ),
                 warmup=True,
             )
-        if self.runtime.shared_prefill_capture or self._has_shared_relu2_startup():
+        if (
+            self.runtime.shared_prefill_capture
+            or self._has_shared_relu2_startup()
+            or self.runtime.ordinary_short_a16_shared
+        ):
             layer.b12x_warmup_provider = self
 
     def _has_shared_relu2_startup(self):
@@ -2288,11 +2417,13 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
         def warm(*, refresh=False):
             self.runtime.warm_identity_prefill()
+            self.runtime.warm_ordinary_short_a16()
             if transformed:
                 self._warm_shared_relu2_startup(layer, refresh=refresh)
 
         def validate():
             self.runtime.validate_identity_prefill()
+            self.runtime.validate_ordinary_short_a16()
             if transformed:
                 self._validate_shared_relu2_startup(layer)
 
@@ -2457,6 +2588,9 @@ class PrqMoERuntime:
         self._packed_a16_rows = None
         self._packed_a16_executions: OrderedDict = OrderedDict()
         self._executions: OrderedDict = OrderedDict()
+        self._ordinary_short_a16_executions: OrderedDict = OrderedDict()
+        self.ordinary_short_a16 = False
+        self.ordinary_short_a16_experts = None
         self.prepared_calls = 0
         static = {}
         if input_scales is not None:
@@ -2770,9 +2904,16 @@ class PrqMoERuntime:
             and prefill_device_resource(self.device) == selected[0]
         )
 
-    def _execution_selection(self, x, topk_ids, decode, *, allow_paired_exact=True):
+    def _execution_selection(
+        self, x, topk_ids, decode, *, allow_paired_exact=True, ordinary_short_a16=False
+    ):
         """Select with the opt-out shared by exact A16 plans."""
         rows, top_k = x.shape[0], topk_ids.shape[1]
+        if ordinary_short_a16:
+            if not decode or not 1 <= rows <= _PREPARED_SHORT_A16_ROWS or top_k != 22:
+                raise ValueError("Short Routed A16 needs real small top-22 rows")
+            capacity = 8 if rows <= 8 else _PREPARED_SHORT_A16_ROWS
+            return (capacity, top_k, True), self._ordinary_short_a16_executions
         intervals = self._paired_exact_row_intervals
         if (
             allow_paired_exact
@@ -2801,7 +2942,14 @@ class PrqMoERuntime:
         return key, self._pinned_executions if pinned else self._executions
 
     def _prepare(
-        self, x, topk_ids, topk_weights, decode: bool, *, allow_paired_exact=True
+        self,
+        x,
+        topk_ids,
+        topk_weights,
+        decode: bool,
+        *,
+        allow_paired_exact=True,
+        ordinary_short_a16=False,
     ):
         from flashinfer.experimental.bolt.preparation import (
             PreparationSession,
@@ -2814,11 +2962,14 @@ class PrqMoERuntime:
             topk_ids,
             decode,
             allow_paired_exact=allow_paired_exact,
+            ordinary_short_a16=ordinary_short_a16,
         )
         exact_paired = executions is self._paired_exact_executions
         capacity = 3 if executions is self._executions else None
         cached = executions.get(key)
-        if cached is not None and not self._scratch_current(cached[2]):
+        if cached is not None and not self._scratch_current(
+            cached[2], capture=ordinary_short_a16
+        ):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("PRQ graph capture found a moved vLLM workspace")
             executions.pop(key)[0].close()
@@ -2845,8 +2996,13 @@ class PrqMoERuntime:
             if override is not None:
                 raise RuntimeError("Paired exact rows require the ordinary W4A16 plan")
             invocation.update(w4a16_block_size_m=8, w4a16_prq1_exact_rows=True)
+        experts = self.decode_experts if decode else self.prefill_experts
+        if ordinary_short_a16:
+            experts = self.ordinary_short_a16_experts
+            if experts is None:
+                raise RuntimeError("Short Routed A16 has no borrowed expert bank")
         plan = moe.plan_execution(
-            experts=self.decode_experts if decode else self.prefill_experts,
+            experts=experts,
             capacity=moe.ExecutionCapacity(max_tokens=key[0], top_k=key[1]),
             invocation=invocation,
             routing=moe.RoutingSpec(deterministic_output=key[0] > 1 and not decode),
@@ -2907,6 +3063,7 @@ class PrqMoERuntime:
                 topk_weights,
                 decode,
                 allow_paired_exact=allow_paired_exact,
+                ordinary_short_a16=ordinary_short_a16,
             )
         return entry
 
@@ -2926,11 +3083,15 @@ class PrqMoERuntime:
             self._paired_exact_executions,
             self._packed_a16_executions,
             self._executions,
+            self._ordinary_short_a16_executions,
         ):
             for key, entry in list(executions.items()):
                 if not self._scratch_current(entry[2]):
                     executions.pop(key)[0].close()
-                    if executions is self._executions:
+                    if (
+                        executions is self._executions
+                        or executions is self._ordinary_short_a16_executions
+                    ):
                         continue
                     if not key[2] and key[0] == short:
                         rewarm_short.append(key[1])
@@ -2975,6 +3136,47 @@ class PrqMoERuntime:
         x, weights, ids = self._inputs(1, top_k)
         self._prepare(x, ids, weights, decode=False)
 
+    def _warm_ordinary_short_a16(self, top_k):
+        if (
+            not self.ordinary_short_a16
+            or not self.prefill_rows
+            or self.hidden != 1024
+            or top_k != 22
+            or not ordinary_prefill_device(self.device)
+        ):
+            return
+        rows = _PREPARED_SHORT_A16_ROWS
+        if self.ordinary_short_a16_experts is None:
+            moe = self.moe
+            bank = self.decode_experts
+            original = bank.plan
+            if original.activation.a16_max_tokens < rows:
+                packing = original.prepared_format.packing
+                if packing not in (
+                    moe.WeightPacking.PRQ1_COMPACT_PAIRED,
+                    moe.WeightPacking.PRQ2_COMPACT_N_MAJOR,
+                ):
+                    return
+                plan = moe.plan_weights(
+                    source=original.source,
+                    activation=replace(original.activation, a16_max_tokens=rows),
+                    geometry=original.geometry,
+                    constraints=moe.WeightPlanConstraints(required_packing=packing),
+                )
+                borrowed = moe.prepare_weights(plan=plan, weights=bank)
+                for name in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale"):
+                    if (
+                        getattr(borrowed._impl, name).data_ptr()
+                        != getattr(bank._impl, name).data_ptr()
+                    ):
+                        raise RuntimeError(
+                            "Short Routed A16 must reuse the original expert bank"
+                        )
+                bank = borrowed
+            self.ordinary_short_a16_experts = bank
+        self._run(*self._inputs(8, top_k), True, ordinary_short_a16=True)
+        self._run(*self._inputs(rows, top_k), True, ordinary_short_a16=True)
+
     def warmup(self, top_k: int) -> None:
         """Prepare decode graph sizes and the short prefill plan during b12x
         warm-up (after the profile run sizes the shared workspace)."""
@@ -2983,6 +3185,7 @@ class PrqMoERuntime:
                 self._run(*self._inputs(tokens, top_k), True)
         if self.prefill_rows:
             self._warm_short_prefill(top_k)
+        self._warm_ordinary_short_a16(top_k)
         if self.routed_prefill is not None:
             self.routed_prefill.warmup(top_k, self.prefill_rows)
         if (
@@ -3006,11 +3209,13 @@ class PrqMoERuntime:
             *self._pinned_executions.values(),
             *self._paired_exact_executions.values(),
             *self._packed_a16_executions.values(),
+            *self._ordinary_short_a16_executions.values(),
         )
         self._executions.clear()
         self._pinned_executions.clear()
         self._paired_exact_executions.clear()
         self._packed_a16_executions.clear()
+        self._ordinary_short_a16_executions.clear()
         with ExitStack() as stack:
             for session, _, _ in entries:
                 stack.callback(session.close)
@@ -3027,6 +3232,7 @@ class PrqMoERuntime:
         prq1_whole_fc1: bool = False,
         prq1_whole_fc2: bool = False,
         allow_paired_exact: bool = True,
+        ordinary_short_a16: bool = False,
     ) -> torch.Tensor:
         capturing = torch.cuda.is_current_stream_capturing()
         allow_paired_exact = (
@@ -3041,6 +3247,7 @@ class PrqMoERuntime:
                 topk_ids,
                 decode,
                 allow_paired_exact=allow_paired_exact,
+                ordinary_short_a16=ordinary_short_a16,
             )
             if not decode:
                 if not (
@@ -3051,7 +3258,7 @@ class PrqMoERuntime:
                         "generic PRQ A4 capture requires a canonical small-group "
                         "pure-prefill proof"
                     )
-            else:
+            elif not ordinary_short_a16:
                 warmed = {
                     k[0]
                     for k in executions
@@ -3075,6 +3282,7 @@ class PrqMoERuntime:
                 topk_weights,
                 decode,
                 allow_paired_exact=allow_paired_exact,
+                ordinary_short_a16=ordinary_short_a16,
             )
         output = torch.empty_like(x)
         with session.capture() if capturing else nullcontext():
@@ -3129,6 +3337,20 @@ class PrqMoERuntime:
         if topk_weights.dtype != torch.float32:
             topk_weights = topk_weights.float()
         topk_weights = topk_weights.contiguous()
+        if (
+            self.ordinary_short_a16_experts is not None
+            and topk_ids.shape[1] == 22
+            and routed_grid_size is None
+            and early_prq1_routes is None
+            and not prq1_whole_fc1
+            and rows <= _PREPARED_SHORT_A16_ROWS
+            and ordinary_moe_short_a16(rows)
+            and ordinary_prefill_device(self.device)
+        ):
+            use_capacity = rows not in self.graph_sizes or rows > self.decode_capacity
+            return self._run(
+                x, topk_weights, topk_ids, True, ordinary_short_a16=use_capacity
+            )
         if (
             self.routed_prefill is not None
             and routed_grid_size is None
@@ -3253,12 +3475,12 @@ def _prq_moe_forward_out(
     between capture and replay (the next graph piece reads them), so the entry
     allocates them in traced code, as for attention."""
     layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    from contextlib import nullcontext
+
     from vllm.model_executor.layers.quantization.utils.prq_caller_outputs import (
         caller_outputs,
         same_output,
     )
-
-    from contextlib import nullcontext
 
     norm_scope = nullcontext()
     if norm_up_ready is not None:
@@ -3657,6 +3879,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         )
         config = get_current_vllm_config()
         self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
+        self.runtime.ordinary_short_a16 = config.speculative_config is None
         self.runtime.prefill_rows = _prefill_rows(config, self.graph_sizes)
         self.runtime.check_long_prefill(
             self.moe.experts_per_token, self.runtime.prefill_rows
@@ -3704,7 +3927,10 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             )
 
             # A later layer can grow the arena during the sizing pass.
-            # Rebind to the locked final arena without compiling fresh code.
+            # Ordinary short A16 prepares on the locked final arena first;
+            # otherwise rebind without compiling fresh code.
+            if runtime.ordinary_short_a16:
+                runtime.warmup(top_k)
             with no_compilation():
                 runtime.warmup(top_k)
 

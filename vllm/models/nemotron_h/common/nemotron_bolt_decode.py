@@ -94,7 +94,9 @@ def _routed_grid_supported() -> bool:
     # The older public wrapper accepts **kwargs too, but its prepared state
     # does not accept this option. Check the actual bind implementation.
     try:
-        from flashinfer.experimental.bolt.moe.fused_moe._preparation import _FusedMoeState
+        from flashinfer.experimental.bolt.moe.fused_moe._preparation import (
+            _FusedMoeState,
+        )
     except ImportError:
         return False
     return "routed_grid_size" in signature(_FusedMoeState.bind).parameters
@@ -114,7 +116,9 @@ def _g32_grid_supported() -> bool:
     if not _routed_grid_supported():
         return False
     try:
-        from flashinfer.experimental.bolt.moe._shared.kernels.w4a16._l23_grid import is_g32_grid_request
+        from flashinfer.experimental.bolt.moe._shared.kernels.w4a16._l23_grid import (
+            is_g32_grid_request,
+        )
     except ImportError:
         return False
     return callable(is_g32_grid_request)
@@ -128,7 +132,9 @@ def _l39_grid_supported() -> bool:
     ):
         return False
     try:
-        from flashinfer.experimental.bolt.moe.fused_moe._preparation import _W4A16PrimaryLaunches
+        from flashinfer.experimental.bolt.moe.fused_moe._preparation import (
+            _W4A16PrimaryLaunches,
+        )
     except ImportError:
         return False
     return hasattr(_W4A16PrimaryLaunches, "packed_l39_grid64")
@@ -1286,6 +1292,7 @@ def create_mixed_decode_dispatch(
     config,
     *,
     policy: Callable = loaded_policy,
+    ordinary_piecewise=False,
 ) -> MixedDecodeDispatch | None:
     """Create a layer-owned delegate after all original weight owners are ready."""
     if not mixed_decode_enabled() or config is None or config.model_config is None:
@@ -1335,8 +1342,10 @@ def create_mixed_decode_dispatch(
         config,
         lambda sms, rows: tactics.get((sms, rows)),
         prepare_roles=_prepare_roles,
+        ordinary_piecewise=ordinary_piecewise,
     )
-    if dispatcher is not None:
+    # The ordinary PIECEWISE delegate replays the pinned decode owners.
+    if dispatcher is not None and not ordinary_piecewise:
         format_key = _format_key(mixer, runtime)
         upper_rows = _SMALL_GROUP_UPPER_ROWS.get(format_key)
         if upper_rows is not None:
@@ -1358,6 +1367,7 @@ def create_mixed_decode_dispatch(
         intervals = _paired_exact_row_formats(format_key, runtime)
         if intervals is not None:
             runtime._declare_paired_exact_rows(intervals)
+    if dispatcher is not None:
         # Full accesses the standard Routed arena. Size it here, before
         # even an optional graph-memory-profiling capture can use the arena.
         full_widths = _full_reservation_rows(runtime.graph_sizes, tactics)

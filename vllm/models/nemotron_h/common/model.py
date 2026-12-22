@@ -97,6 +97,9 @@ from vllm.sequence import IntermediateTensors
 
 from .calibrated_norm_packet import calibrated_norm_packet, register_calibrated_norm_moe
 from .latent_output_join import Q8LatentOutputLinear
+from .mixed_decode_dispatch import ordinary_piecewise_admitted
+from .ordinary_moe_prefix import OrdinaryMoEPrefixWarmup
+from .ordinary_moe_step import raw_step
 
 
 def _uses_tree_verification(vllm_config: VllmConfig | None = None) -> bool:
@@ -163,7 +166,9 @@ class NemotronHMLP(nn.Module):
         if callable(bind_activation):
             bind_activation(self.down_proj, self.act_fn)
         bind_packet = getattr(
-            getattr(self.down_proj, "quant_method", None), "bind_calibrated_shared_packet", None
+            getattr(self.down_proj, "quant_method", None),
+            "bind_calibrated_shared_packet",
+            None,
         )
         if bind_packet is not None:
             bind_packet(self.down_proj, self.up_proj)
@@ -237,9 +242,7 @@ class NemotronHMoE(nn.Module):
         # Load balancing settings.
         self.enable_eplb = parallel_config.enable_eplb
 
-        self.n_redundant_experts = (
-            parallel_config.eplb_config.num_redundant_experts
-        )  # noqa: E501
+        self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts  # noqa: E501
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
@@ -461,6 +464,8 @@ class NemotronHMoEDecoderLayer(nn.Module):
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
         self._mixed_bolt_decode = None
+        self._b12x_mixed_prefix_dispatch = None
+        self._b12x_mixed_prefix_graphs = {}
         # Opt-in: replay the warmed decode recipe for proven short prompt rows
         # in eager steps without speculative decoding.
         self._b12x_prompt_a16 = os.getenv("VLLM_B12X_BOLT_PROMPT_A16") == "1"
@@ -500,9 +505,15 @@ class NemotronHMoEDecoderLayer(nn.Module):
 
         from .nemotron_bolt_decode import create_mixed_decode_dispatch
 
-        self._mixed_bolt_decode = create_mixed_decode_dispatch(
-            self, get_current_vllm_config_or_none()
-        )
+        config = get_current_vllm_config_or_none()
+        self._mixed_bolt_decode = create_mixed_decode_dispatch(self, config)
+        prefix = self._mixed_bolt_decode
+        if prefix is None and self._b12x_calibrated_norm_module is None:
+            prefix = create_mixed_decode_dispatch(self, config, ordinary_piecewise=True)
+        self._b12x_mixed_prefix_dispatch = prefix
+        # The compiled-mode dispatcher also serves the prefix of raw mixed steps.
+        if prefix is not None and ordinary_piecewise_admitted(config):
+            self.b12x_warmup_provider = OrdinaryMoEPrefixWarmup()
 
     def forward(
         self,
@@ -510,6 +521,13 @@ class NemotronHMoEDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         **kwargs,
     ):
+        if residual is not None and not torch.compiler.is_compiling():
+            split = raw_step(self, hidden_states, residual)
+            if split is not None:
+                return split
+        return self._b12x_ordinary_moe_forward(hidden_states, residual)
+
+    def _b12x_ordinary_moe_forward(self, hidden_states, residual):
         if self._mixed_bolt_decode is not None and residual is not None:
             # The add-RMSNorm stays in the compiled graph; the opaque op runs
             # only the MoE block on its output.
@@ -1074,9 +1092,7 @@ class NemotronHForCausalLM(
             assert example_moe is not None
             self.num_logical_experts = example_moe.n_logical_experts
             self.num_physical_experts = example_moe.n_physical_experts
-            self.num_local_physical_experts = (
-                example_moe.n_local_physical_experts
-            )  # noqa: E501
+            self.num_local_physical_experts = example_moe.n_local_physical_experts  # noqa: E501
             self.num_routed_experts = example_moe.n_routed_experts
             self.num_shared_experts = example_moe.n_shared_experts
             self.num_redundant_experts = example_moe.n_redundant_experts

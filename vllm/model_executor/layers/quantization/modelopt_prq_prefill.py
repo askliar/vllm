@@ -35,6 +35,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.phase_split import (
     HostTokenPartition,
+    active_mixed_moe_rows,
 )
 
 logger = init_logger(__name__)
@@ -114,12 +115,15 @@ def pure_prefill_proven(rows: int) -> bool:
     context = get_forward_context()
     if context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
         return False
-    proof = context.host_token_partition
+    proof = active_mixed_moe_rows(rows) or context.host_token_partition
     return (
         isinstance(proof, HostTokenPartition)
         and type(rows) is int
         and proof.logical_rows == proof.physical_rows == rows
-        and proof.decode_rows == 0
+        and (
+            proof.decode_rows == 0
+            or (rows >= 129 and proof.ordinary_moe_decode_rows == 0)
+        )
     )
 
 

@@ -304,7 +304,11 @@ def q8_latent_output_join_enabled(layer):
 
     if torch.compiler.is_compiling() or not is_forward_context_available():
         return False
-    proof = get_forward_context().host_token_partition
+    from vllm.model_executor.layers.quantization.utils.phase_split import (
+        active_mixed_moe_partition,
+    )
+
+    proof = active_mixed_moe_partition() or get_forward_context().host_token_partition
     rows = getattr(proof, "logical_rows", None)
     weight = getattr(layer, "b12x_block_weight", None)
     return bool(

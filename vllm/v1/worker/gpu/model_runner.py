@@ -65,6 +65,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
 )
 from vllm.model_executor.layers.quantization.utils.phase_split import (
+    ordinary_moe_requires_raw_step,
     runner_host_partition,
 )
 from vllm.model_executor.model_loader import get_model_loader
@@ -2366,25 +2367,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 prefill_only=batch_desc.prefill_only,
             )
 
+            # #74778 decides the phase (prefill_only) with speculative decoding;
+            # without it, the partition also proves mixed steps' row spans.
+            phase_partition = None
+            if not (dummy_run or is_profile) and (
+                batch_desc.prefill_only or self.speculative_config is None
+            ):
+                phase_partition = runner_host_partition(
+                    self,
+                    scheduler_output,
+                    input_batch,
+                    batch_desc.num_ubatches,
+                    allow_token_padding=batch_desc.cg_mode == CUDAGraphMode.PIECEWISE,
+                )
+            raw_moe = ordinary_moe_requires_raw_step(
+                self.vllm_config, phase_partition, batch_desc.cg_mode
+            )
             with set_forward_context(
                 attn_metadata,
                 self.vllm_config,
                 num_tokens=input_batch.num_tokens_after_padding,
-                cudagraph_runtime_mode=batch_desc.cg_mode,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE
+                if raw_moe
+                else batch_desc.cg_mode,
                 num_tokens_across_dp=dp_sync_state
                 and dp_sync_state.num_tokens_across_dp,
                 batch_descriptor=batch_descriptor,
                 ubatch_slices=ubatch_slices,
                 slot_mapping=slot_mappings_by_layer,
-                skip_compiled=skip_compiled,
+                skip_compiled=skip_compiled or raw_moe,
                 is_padding=input_batch.is_padding,
-                # #74778 decides the phase (prefill_only); the partition only
-                # carries the unpadded row counts that the GB10 prefill paths need.
-                host_token_partition=None
-                if dummy_run or is_profile or not batch_desc.prefill_only
-                else runner_host_partition(
-                    self, scheduler_output, input_batch, batch_desc.num_ubatches
-                ),
+                host_token_partition=phase_partition,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
@@ -2394,7 +2407,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.ubatch_runner.run(
                         self.model, model_inputs, ubatch_state
                     )
-                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE and not raw_moe:
                     # Run the PIECEWISE graph (compiled PW cudagraph or breakable
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.

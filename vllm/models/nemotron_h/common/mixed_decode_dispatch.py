@@ -88,6 +88,26 @@ def compile_admitted(compilation) -> bool:
     )
 
 
+def ordinary_piecewise_admitted(config) -> bool:
+    """VLLM_COMPILE with PIECEWISE mixed steps and no speculative decoding:
+    the runner may run a verified mixed step on the raw model (opt-in with an
+    explicit VLLM_B12X_BOLT_MIXED_DECODE=1, as `ordinary_moe_requires_raw_step`).
+    """
+    import os
+
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    compilation = config.compilation_config
+    return (
+        os.getenv("VLLM_B12X_BOLT_MIXED_DECODE") == "1"
+        and compilation.mode == CompilationMode.VLLM_COMPILE
+        and compilation.cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE
+        and compilation.splitting_ops is not None
+        and not compilation.use_inductor_graph_partition
+        and config.speculative_config is None
+    )
+
+
 def _decode_phase(rows, runtime):
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -273,7 +293,7 @@ class MixedDecodeDispatch:
     """
 
     @classmethod
-    def create(cls, layer, config, row_policy, **options):
+    def create(cls, layer, config, row_policy, *, ordinary_piecewise=False, **options):
         """Return a dispatcher for the loaded model hook, or None on a miss."""
         from flashinfer.experimental.bolt.gemm.blockscaled import NVFP4LinearWeight
 
@@ -294,7 +314,11 @@ class MixedDecodeDispatch:
         if (
             config.model_config is None
             or config.lora_config is not None
-            or not compile_admitted(config.compilation_config)
+            or not (
+                ordinary_piecewise_admitted(config)
+                if ordinary_piecewise
+                else compile_admitted(config.compilation_config)
+            )
             or envs.VLLM_BATCH_INVARIANT
             or not bolt.gb10_decode_enabled()
         ):
@@ -688,7 +712,9 @@ class MixedDecodeDispatch:
                 "Moving the Shared wait requires the M8 logits-only early-pack tactic"
             )
         if tactic.early_prq1_pack:
-            from flashinfer.experimental.bolt.moe._shared.kernels.w4a16.route_pack import EarlyPRQ1RoutePacker
+            from flashinfer.experimental.bolt.moe._shared.kernels.w4a16.route_pack import (
+                EarlyPRQ1RoutePacker,
+            )
 
             resource = decode_stream_resource(main, hidden.device)
             if (
