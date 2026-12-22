@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from vllm.config import CUDAGraphMode
 from vllm.model_executor.layers.fused_moe.router import gate_linear as gate
 from vllm.model_executor.layers.fused_moe.router import gate_prefill as support
 
@@ -40,6 +41,9 @@ class TensorMetadata:
 
     def float(self):
         return TensorMetadata(self.shape, torch.float32, device=str(self.device))
+
+    def t(self):
+        return TensorMetadata(self.shape[::-1], self.dtype, pointer=self.pointer)
 
 
 @pytest.fixture
@@ -172,7 +176,7 @@ def test_unsupported_returns_before_compile_or_output_allocation(
     elif reason == "batch_invariant":
         monkeypatch.setattr(support.envs, "VLLM_BATCH_INVARIANT", True)
     elif reason == "rows":
-        x = s.source(1536)
+        x = s.source(8193)
     elif reason == "quantized":
         gl.is_unquantized = False
     elif reason == "bias":
@@ -251,27 +255,33 @@ def test_opaque_runtime_uses_current_context_alias_and_phase(services, monkeypat
     gl = s.layer(prefix="test.gate")
     x = s.source()
     x.marker = 13
+    out = TensorMetadata((1024, 256), torch.float32)
+    name = gl._b12x_gate_op_name
     monkeypatch.setattr(fc, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
-        fc, "get_forward_context", lambda: NS(no_compile_layers={"test.gate": gl})
+        fc,
+        "get_forward_context",
+        lambda: NS(
+            no_compile_layers={"test.gate": gl},
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        ),
     )
-    assert support._gate_dispatch(x, gl.weight, gl._b12x_gate_op_name).marker == 13
-    assert len(s.runs) == 1
+    assert support._gate_dispatch(x, gl.weight, name, out) is None
+    assert out.marker == 13 and len(s.runs) == 1
     fallback = []
-    monkeypatch.setattr(
-        torch.nn.functional,
-        "linear",
-        lambda a, w: fallback.append((a, w)) or "F32 fallback",
-    )
+    monkeypatch.setattr(torch, "mm", lambda a, w, *, out: fallback.append((a, w, out)))
     s.proof = False
-    assert support._gate_dispatch(x, gl.weight, gl._b12x_gate_op_name) == "F32 fallback"
-    assert fallback[-1][0].dtype == torch.float32 and fallback[-1][1] is gl.weight
+    support._gate_dispatch(x, gl.weight, name, out)
+    a, w, written = fallback[-1]
+    assert a.dtype == torch.float32 and w.pointer == gl.weight.pointer
+    assert written is out
     s.proof = True
     s.resource = (40, 40, 0)
-    assert support._gate_dispatch(x, gl.weight, gl._b12x_gate_op_name) == "F32 fallback"
+    support._gate_dispatch(x, gl.weight, name, out)
+    assert len(fallback) == 2
     stale = TensorMetadata(gl.weight.shape, gl.weight.dtype)
     with pytest.raises(RuntimeError, match="weight changed"):
-        support._gate_dispatch(x, stale, gl._b12x_gate_op_name)
+        support._gate_dispatch(x, stale, name, out)
     assert len(s.runs) == 1
 
 
@@ -283,7 +293,9 @@ def test_existing_static_context_registration_and_duplicate(services, monkeypatc
     monkeypatch.setattr(
         config,
         "get_current_vllm_config_or_none",
-        lambda: NS(compilation_config=NS(static_forward_context=context)),
+        lambda: NS(
+            compilation_config=NS(static_forward_context=context, splitting_ops=None)
+        ),
     )
     gl = s.layer(prefix="unit.gate")
     assert context["unit.gate"] is gl
@@ -306,11 +318,11 @@ def test_real_dynamic_torchcompile_graph_keeps_opaque_op_and_fake_F32_shape(
     # Dynamo initializes its device registry even for a CPU-only FX backend.
     # This explicit zero-device service performs no real CUDA enumeration.
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
-    name = "vllm::b12x_gate_fp32_storage_prefill"
+    name = "vllm::b12x_gate_fp32_storage_prefill_out"
     library = None
     if not torch._C._dispatch_has_kernel_for_dispatch_key(name, "CPU"):
         library = torch.library.Library("vllm", "IMPL", "CPU")
-        library.impl("b12x_gate_fp32_storage_prefill", support._gate_dispatch)
+        library.impl("b12x_gate_fp32_storage_prefill_out", support._gate_dispatch)
     layer = object.__new__(gate.GateLinear)
     torch.nn.Module.__init__(layer)
     layer.weight = torch.nn.Parameter(torch.randn(256, 4096), requires_grad=False)
@@ -337,8 +349,12 @@ def test_real_dynamic_torchcompile_graph_keeps_opaque_op_and_fake_F32_shape(
         assert actual.shape == (rows, 256) and actual.dtype == torch.float32
         assert torch.equal(actual, gold)
     assert len(graphs) == 1
-    ops = [n for n in graphs[0].graph.nodes if n.op == "call_function"]
-    assert len(ops) == 1 and "b12x_gate_fp32_storage_prefill" in str(ops[0].target)
+    ops = [
+        n
+        for n in graphs[0].graph.nodes
+        if n.op == "call_function" and "b12x_gate" in str(n.target)
+    ]
+    assert len(ops) == 1 and "b12x_gate_fp32_storage_prefill_out" in str(ops[0].target)
     assert "data_ptr" not in graphs[0].code and "prefill_proven" not in graphs[0].code
     # Symbolic M survives fake inference, rather than freezing a traced row branch.
     assert symbolic_inputs

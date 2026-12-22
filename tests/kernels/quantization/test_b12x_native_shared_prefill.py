@@ -869,7 +869,9 @@ def test_native_shared_a4_owners_borrow_one_device_arena(services):
         *up._b12x_shared_prefill_owners.values(),
         *down._b12x_shared_prefill_owners.values(),
     ]
-    assert len(owners) == 12
+    # 12 exact owners plus 5 live-capacity owners: four Down rows and Up 8K.
+    # Up 1K/2K/4K live queries equal their exact queries and reuse the owner.
+    assert len(owners) == 17
     arena = support._A4_ARENAS[source.device][0]
     assert arena.numel() == max(o.required for o in owners) > 0
     assert all(o.plan.prepared.state.workspace is None for o in owners)

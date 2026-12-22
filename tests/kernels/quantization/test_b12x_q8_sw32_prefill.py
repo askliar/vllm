@@ -155,7 +155,7 @@ def test_q8_normal_declines_without_preparation(services, reason):
     elif reason == "green":
         s.ordinary = False
     elif reason == "other_row":
-        rows = 3072
+        rows = 8193
     elif reason == "other_prefix":
         layer.prefix = "model.other"
     elif reason == "wrong_orientation":
@@ -776,7 +776,7 @@ def test_selected_rows_provided_warm_at_both_capacities(
     def owner(layer, source, shared, api, **kw):
         assert kw["warmup"]
         out = kw.get("out")
-        seen.append((source.shape[0], out is not None))
+        seen.append((source.shape[0], kw["warmup_mask_m"], out is not None))
         return SimpleNamespace(run=lambda *a, **k: None)
 
     monkeypatch.setattr(support, "q8_latent_output_join_owner", owner)
@@ -784,9 +784,10 @@ def test_selected_rows_provided_warm_at_both_capacities(
         real_q8_join_layer, None, (capacity,), torch.bfloat16
     )
     expected = [
-        (r, provided)
+        (r, mask_m, provided)
         for r in (1024, 2048, 4096, 8192)
         if r <= capacity
+        for mask_m in (False, True)
         for provided in (False, True)
     ]
     assert seen == expected

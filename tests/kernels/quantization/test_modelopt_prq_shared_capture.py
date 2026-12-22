@@ -360,9 +360,7 @@ def test_stale_capture_rejected_before_output_or_API(services, monkeypatch, muta
     assert not s.state.mm and s.state.workspace_calls == calls
 
 
-@pytest.mark.parametrize(
-    "case", ["mixed", "padded", "FULL", "PIECEWISE", "off", "row2049", "green"]
-)
+@pytest.mark.parametrize("case", ["mixed", "padded", "FULL", "off", "green"])
 def test_existing_decode_and_splitting_policies_retained(services, case):
     s = services
     rows = 1024
@@ -370,13 +368,10 @@ def test_existing_decode_and_splitting_policies_retained(services, case):
         s.proof(rows, lengths=[1, 1023])
     elif case == "padded":
         s.proof(rows, active=1000)
-    elif case in ("FULL", "PIECEWISE"):
-        s.state.mode = getattr(s.Mode, case)
+    elif case == "FULL":
+        s.state.mode = s.Mode.FULL
     elif case == "off":
         s.runtime.shared_prefill_capture = False
-    elif case == "row2049":
-        rows = 2049
-        s.proof(rows)
     elif case == "green":
         s.state.ordinary = False
     assert not s.runtime._prefill_capture_selected(rows)
@@ -384,6 +379,23 @@ def test_existing_decode_and_splitting_policies_retained(services, case):
     x = torch.ones((rows, 4), dtype=torch.bfloat16)
     s.runtime(x)
     assert s.state.mm[-1]["decode"]
+
+
+@pytest.mark.parametrize("case", ["PIECEWISE", "row2049"])
+def test_eager_splitting_op_and_ranged_rows_run_a4(services, case):
+    # A splitting op runs A4 outside PIECEWISE capture, and a proven row count
+    # inside the capacity (not only 1K/2K/4K/8K) is selected for A4.
+    s = services
+    rows = 1024
+    if case == "PIECEWISE":
+        s.state.mode = s.Mode.PIECEWISE
+        assert not s.runtime._prefill_capture_selected(rows)
+    else:
+        rows = 2049
+        s.proof(rows)
+        assert s.runtime._prefill_capture_selected(rows)
+    s.runtime(torch.ones((rows, 4), dtype=torch.bfloat16))
+    assert not s.state.mm[-1]["decode"]
 
 
 def test_weak_proof_does_not_retain_retired_arena_and_rewarms(services):
