@@ -461,6 +461,9 @@ class NemotronHMoEDecoderLayer(nn.Module):
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
         self._mixed_bolt_decode = None
+        # Opt-in: replay the warmed decode recipe for proven short prompt rows
+        # in eager steps without speculative decoding.
+        self._b12x_prompt_a16 = os.getenv("VLLM_B12X_BOLT_PROMPT_A16") == "1"
         if os.getenv("VLLM_B12X_BOLT_MIXED_DECODE", "1") == "1":
             self._register_mixed_decode(prefix)
         self._b12x_calibrated_norm_layer_idx = layer_idx

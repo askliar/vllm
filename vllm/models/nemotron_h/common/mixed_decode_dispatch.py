@@ -871,6 +871,90 @@ class MixedDecodeDispatch:
             self._log_capture(rows, resource[0], execution.tactic)
         return output
 
+    def run_prompt_a16(self, layer, hidden):
+        """Replay a normally warmed Bolt Full recipe for proven prompt rows.
+
+        Opt-in (VLLM_B12X_BOLT_PROMPT_A16=1), eager steps without speculative
+        decoding only: `hidden` is the normalized input of a short prompt
+        chunk that host metadata proves holds only original prompt tokens.
+        """
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import get_forward_context
+        from vllm.model_executor.layers.quantization.utils.phase_split import (
+            prompt_only_proven,
+        )
+
+        if (
+            torch.compiler.is_compiling()
+            or hidden.ndim != 2
+            or hidden.shape[1] != 4096
+            or hidden.dtype != torch.bfloat16
+            or hidden.device != self.runtime.device
+            or not hidden.is_cuda
+            or not hidden.is_contiguous()
+        ):
+            return None
+        rows = hidden.shape[0]
+        if (
+            rows not in (16, 64, 127)
+            or rows > self.runtime.decode_capacity
+            or rows not in self.runtime.graph_sizes
+            or not prompt_only_proven(rows)
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        ):
+            return None
+
+        from .nemotron_bolt_decode import _format_key
+
+        formats = _format_key(layer.mixer, self.runtime)
+        if formats not in (
+            (256, 2048, "p2", 128, 128, "prq2_compact_n_major", "prq3", "prq3"),
+            (
+                512,
+                2560,
+                "p2",
+                128,
+                128,
+                "prq2_compact_n_major",
+                ("nvfp4", "a16"),
+                ("nvfp4", "a16"),
+            ),
+        ):
+            return None
+        main = torch.cuda.current_stream(hidden.device)
+        resource = decode_stream_resource(main, self.runtime.device)
+        if resource != (48, 48, 0):
+            return None
+        execution = self.executions.get((resource, rows))
+        if execution is None or execution.full is None:
+            return None
+        full = execution.full
+        side, latent = self.streams[resource]
+        if main == side or (
+            execution.tactic.separate_latent_stream
+            and (latent is None or main == latent)
+        ):
+            return None
+        key = (rows, 22, int(full.cue), True, False)
+        prepared = full.routed.executions.get(key)
+        if (
+            prepared is None
+            or prepared[0].state == "CLOSED"
+            or prepared[1].prepared is None
+            or prepared[1].prepared.closed
+            or not self.runtime._scratch_current(prepared[2], capture=True)
+        ):
+            return None
+        return self._run(
+            layer,
+            hidden,
+            execution,
+            main,
+            side,
+            latent if execution.tactic.separate_latent_stream else None,
+            capturing=torch.cuda.is_current_stream_capturing(),
+        )
+
     def _admit(self, layer, hidden, key, main):
         """Eager first call of one width: select, prepare, run, then publish."""
         if key in self.disabled_widths:
