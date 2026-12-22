@@ -631,17 +631,23 @@ def test_l70_native_packet_caller_owner(rows, capturing, fault):
     bank = NS(codec="prq3", in_features=5376, out_features=4096, prq_sf_domain="raw_signed",
               w2s_alpha=None, values=scalar, metadata=scalar, weight_scale_2=scalar)
     up_prepared, down_prepared = NS(closed=False), NS(closed=fault == "closed")
-    up_proj, plan = NS(), NS(prepared=down_prepared)
+    prefix = "model.layers.70.mixer.shared_experts."
+    up_proj, plan = NS(prefix=prefix + "up_proj"), NS(prepared=down_prepared)
     up = NS(plan=NS(prepared=up_prepared), activation_scale=scalar,
             weight=NS(values=scalar, scale_mma=scalar, global_scale=scalar))
-    down = NS(device=source.device, packed=bank, activation_scale=scalar,
-              prefill_relu2_roles={(rows, "relu2_cuda_then_bf16_v1"): plan}, outputs=4096, k=5376)
-    packet = NS(rows=rows, down=NS(input_transform="relu2_cuda_then_bf16_v1",
-                                  query=NS(output_mode="provided", workspace_form="provided")))
+    middle = rows in (2048, 4096)
+    transform = "relu2_cuda_then_bf16_v1"
+    down = NS(device=source.device, packed=bank, activation_scale=scalar, plans={False: plan},
+              prefill_relu2_roles={(rows, transform): plan}, outputs=4096, k=5376)
+    packet = NS(rows=rows, down=NS(input_transform="identity" if middle else transform,
+                                  query=NS(output_mode="provided", workspace_form="provided",
+                                           activation_mode="quantized", num_tokens=8192, expected_m=None)))
+    down_prepared.state = NS(resolve_rows=lambda actual: packet.down if actual == rows else None)
     match = packet, up, plan, up_prepared, down_prepared, bank, scalar
-    method = NS(runtime=down, _native_shared_up_proj=lambda: up_proj,
+    method = NS(runtime=down, _native_shared_up_proj=lambda: up_proj, prefix=prefix + "down_proj",
+                _native_shared_up_packet_middles=(2048, 4096),
                 _native_shared_up_ready=fault != "not_ready", _native_shared_up_packets={rows: match})
-    shared_layer = NS(up_proj=up_proj, down_proj=NS(quant_method=method))
+    shared_layer = NS(up_proj=up_proj, down_proj=NS(quant_method=method, prefix=method.prefix))
     shared_layer.down_proj._prq_relu2_down_prefill = fault != "parent_only"
     if fault == "parent_only":
         shared_layer._prq_relu2_down_prefill = True
@@ -674,9 +680,17 @@ def test_l70_native_packet_caller_owner(rows, capturing, fault):
             assert result is None and not calls
         else:
             assert calls.pop() is result
-        selected = rows in outputs._L70_NATIVE_PACKET_CALLER_ROWS
-        # The paired raw role also gives 2048/4096 rows the routed destination.
         assert (result is routed) is (fault not in (
             "atomic", "bank_alias", "route_alias", "mixed", "aux_stream"))
-        assert (actual_shared is shared) is (selected and fault in ("normal", "route_alias"))
+        assert (actual_shared is shared) is (fault in ("normal", "route_alias"))
+        if middle and fault == "normal":
+            with (
+                patch.object(down_prepared.state, "resolve_rows", lambda actual: None),
+                outputs.caller_outputs(layer, source, logits, shared_input, None, routed, shared),
+            ):
+                assert outputs.routed_output(runtime, source) is routed
+                assert outputs.shared_output(bank, logical) is None
+            with outputs.caller_outputs(layer, source, logits, None, None, routed, shared):
+                assert outputs.routed_output(runtime, source) is routed
+                assert outputs.shared_output(bank, logical) is None
     assert not calls and outputs.routed_output(runtime, source) is None

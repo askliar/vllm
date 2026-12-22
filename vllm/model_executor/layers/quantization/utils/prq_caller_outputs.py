@@ -47,7 +47,9 @@ class _Destination:
     shared_descriptor: tuple | None = None
 
 
-_L70_NATIVE_PACKET_CALLER_ROWS = (1024, 8192)
+_L70_NATIVE_PACKET_MIDDLE_ROWS = (2048, 4096)
+_L70_NATIVE_PACKET_CALLER_ROWS = (1024, *_L70_NATIVE_PACKET_MIDDLE_ROWS, 8192)
+_L70_NATIVE_PACKET_DOWN_PREFIX = ".layers.70.mixer.shared_experts.down_proj"
 
 
 def _l70_native_packet_shared_bank(shared, source, destination):
@@ -84,16 +86,34 @@ def _l70_native_packet_shared_bank(shared, source, destination):
         or plan.prepared is not down_prepared
         or up_prepared.closed
         or down_prepared.closed
-        or down.prefill_relu2_roles.get((rows, "relu2_cuda_then_bf16_v1")) is not plan
         or down.packed is not bank
         or down.activation_scale is not activation
         or (bank.codec, bank.in_features, bank.out_features, bank.prq_sf_domain)
         != ("prq3", 5376, 4096, "raw_signed")
         or bank.w2s_alpha is not None
         or packet.rows != rows
-        or packet.down.input_transform != "relu2_cuda_then_bf16_v1"
         or packet.down.query.output_mode != "provided"
         or packet.down.query.workspace_form != "provided"
+    ):
+        return None
+    transform = "relu2_cuda_then_bf16_v1"
+    if rows in _L70_NATIVE_PACKET_MIDDLE_ROWS:
+        prefix = getattr(method, "prefix", "")
+        if (
+            not prefix.endswith(_L70_NATIVE_PACKET_DOWN_PREFIX)
+            or getattr(up_proj, "prefix", "") != prefix.removesuffix("down_proj") + "up_proj"
+            or getattr(down_proj, "prefix", "") != prefix
+            or rows not in method._native_shared_up_packet_middles
+            or down.plans.get(False) is not plan
+            or down_prepared.state.resolve_rows(rows) is not packet.down
+            or packet.down.input_transform != "identity"
+            or packet.down.query.activation_mode != "quantized"
+            or (packet.down.query.num_tokens, packet.down.query.expected_m) != (8192, None)
+        ):
+            return None
+    elif (
+        down.prefill_relu2_roles.get((rows, transform)) is not plan
+        or packet.down.input_transform != transform
     ):
         return None
     manager = current_workspace_manager()
@@ -444,7 +464,7 @@ def _destination(
         if geometry == (256, 1024, 1536) and rows in _L70_NATIVE_PACKET_CALLER_ROWS:
             expected = ("calibrated_row_a4_p1_dual32_raw_e256_i1536_v50", "prq3")
             l70_packet = True
-        if paired_raw:
+        if paired_raw and not l70_packet:
             expected = (selected_role, None)
         if expected is None:
             return None
@@ -525,14 +545,47 @@ def _destination(
             shared_weight = packed
     if native_pair:
         shared_weight = _paired_native_shared_bank(shared, source, shared_out)
+    elif l70_packet:
+        if rows in _L70_NATIVE_PACKET_MIDDLE_ROWS and (
+            shared_input is None
+            or tuple(shared_input.shape) != (rows, 4096)
+            or shared_input.dtype != source.dtype
+            or shared_input.device != source.device
+            or not shared_input.is_contiguous()
+            or shared_input.data_ptr() % 16
+        ):
+            shared_weight = None
+        else:
+            shared_weight = _l70_native_packet_shared_bank(shared, source, shared_out)
     elif paired_raw:
         shared_weight = None
-    elif l70_packet:
-        shared_weight = _l70_native_packet_shared_bank(shared, source, shared_out)
     elif paired_premapped_8k:
         down = getattr(getattr(shared, "_layer", None), "down_proj", None)
         method = getattr(down, "quant_method", None)
-        if getattr(method, "prefix", "").endswith(".layers.65.mixer.shared_experts.down_proj"):
+        layer_owner = getattr(shared, "_layer", None)
+        up = getattr(layer_owner, "up_proj", None)
+        prefix = getattr(down, "prefix", "")
+        if (
+            prefix.endswith(".layers.59.mixer.shared_experts.down_proj")
+            and getattr(up, "prefix", "") == prefix.removesuffix("down_proj") + "up_proj"
+            and shared_input is not None
+            and tuple(shared_input.shape) == (8192, 4096)
+            and shared_input.dtype == source.dtype
+            and shared_input.device == source.device
+            and shared_input.is_contiguous()
+            and shared_input.data_ptr() % 16 == 0
+        ):
+            # Keep the exact original native Down query and prepared arena.
+            from vllm.v1.worker.workspace import current_workspace_manager, is_workspace_manager_initialized
+
+            shared_weight = None
+            if shared_out is not None and is_workspace_manager_initialized():
+                manager = current_workspace_manager()
+                arena = manager._current_workspaces[manager._get_workspace_id()]
+                if arena is not None and not _overlap(shared_out, arena):
+                    shared_weight = _paired_native_shared_bank(shared, source, shared_out)
+            expected_shared_codec = None
+        elif getattr(method, "prefix", "").endswith(".layers.65.mixer.shared_experts.down_proj"):
             packet_bank = _l70_native_packet_shared_bank(shared, source, shared_out)
             if packet_bank is not None:
                 packet = method._native_shared_up_packets[rows][0]
