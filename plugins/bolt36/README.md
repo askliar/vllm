@@ -8,13 +8,14 @@ See [plugin registration](src/vllm_bolt36/__init__.py), [LiteTree](src/vllm_bolt
 
 ## Run
 
-Enter your NGC API key at the Docker password prompt.
+Use the prebuilt image `day0-24c66b2325bd`. Enter your NGC API key at the Docker password prompt.
 
 ```bash
 git clone --depth 1 --branch codex/bolt36-day0 https://github.com/askliar/vllm.git
 cd vllm/plugins/bolt36
 docker login nvcr.io -u '$oauthtoken'
-docker build -t bolt36:local .
+export IMAGE=nvcr.io/0767305323357365/nemotron-rtx-edge/bolt36-vllm@sha256:7ee9059a151c3130feb14028dc9e6d915add1aa4691bedab8b3391adc56a4051
+docker pull "$IMAGE"
 hf auth login
 export TARGET="$HOME/bolt36/target" DRAFT="$HOME/bolt36/draft"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB --revision 82ae7d10129e5ad5e61e0914b9d85fc35a315cb0 --local-dir "$TARGET"
@@ -38,13 +39,13 @@ python3 smoke.py
 
 Check that `num_drafts` and `num_accepted_tokens` exceed zero.
 
-## Verify the installation
+## Optional checks
 
-Stop the server first. The build reuses the previous NGC image for its compiled dependencies.
+Stop the server first. Run these checks in the original terminal.
 
 ```bash
-docker run --rm -i --entrypoint python3 bolt36:local - <check-wheel.py
-docker run --rm --gpus all -i --entrypoint python3 bolt36:local - <verify-cache.py
-docker run --rm --gpus all -i --entrypoint python3 bolt36:local - stock <activation.py
-docker run --rm --gpus all -i -e VLLM_PLUGINS=bolt36 --entrypoint python3 bolt36:local - enabled <activation.py
+docker run --rm -i --entrypoint python3 "$IMAGE" - <check-wheel.py
+docker run --rm --gpus all -i --entrypoint python3 "$IMAGE" - <verify-cache.py
+docker run --rm --gpus all -i --entrypoint python3 "$IMAGE" - stock <activation.py
+docker run --rm --gpus all -i -e VLLM_PLUGINS=bolt36 --entrypoint python3 "$IMAGE" - enabled <activation.py
 ```

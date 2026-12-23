@@ -6,7 +6,7 @@ target=${1:?Set the target checkpoint directory}
 draft=${2:?Set the LiteTree checkpoint directory}
 test -s "$target/hf_quant_config.json"
 test -s "$draft/tree_head/model.safetensors"
-image=${IMAGE:-bolt36:local}
+image=${IMAGE:-nvcr.io/0767305323357365/nemotron-rtx-edge/bolt36-vllm@sha256:7ee9059a151c3130feb14028dc9e6d915add1aa4691bedab8b3391adc56a4051}
 exec docker run --rm --gpus all --ipc host -p 127.0.0.1:8000:8000 \
   -e VLLM_PLUGINS=bolt36 -e BOLT36_INT8_STATE=1 -e VLLM_USE_V2_MODEL_RUNNER=1 -e HF_HUB_OFFLINE=1 \
   -e PRQ2_GB10_DECODE=1 -e VLLM_B12X_BF16_PREFILL_GATE=1 \
