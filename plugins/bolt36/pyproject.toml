@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-bolt36"
+version = "0.1.1"
+description = "Bolt 3.6 model and kernel integration for released vLLM"
+requires-python = ">=3.13"
+dependencies = ["vllm==0.35.0"]
+
+[project.entry-points."vllm.general_plugins"]
+bolt36 = "vllm_bolt36:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vllm_bolt36 = ["source_versions.json"]
