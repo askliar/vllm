@@ -56,11 +56,8 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm_bolt36.mamba import (
-    MambaMixer2,
-    mamba2_in_proj_stacked_mapping,
-    packed_state_shape,
-)
+from vllm_bolt36.mamba import MambaMixer2
+from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba2_in_proj_stacked_mapping
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -340,7 +337,7 @@ class NemotronHMoE(nn.Module):
             entry = getattr(method, "moe_forward_entry", None)
             if entry is not None:
                 self.experts._forward_entry = entry(self.shared_experts is not None)
-                # PRQ shares its workspace with routed experts. 0.35.0 reads
+                # PRQ shares its workspace with routed experts. vLLM reads
                 # _stream directly. The plugin's packet guards use on_main_stream.
                 shared = self.experts.shared_experts
                 if shared is not None and method.shared_experts_on_main_stream:
@@ -997,8 +994,6 @@ class NemotronHForCausalLM(
             cache_config.mamba_cache_dtype,
             cache_config.mamba_ssm_cache_dtype,
         )
-        if os.getenv("BOLT36_INT8_STATE") == "1":
-            base_dtype = (base_dtype[0], torch.int8)
         if cache_config.use_replayssm:
             return MambaStateDtypeCalculator.append_replayssm_ring(
                 base_dtype,
@@ -1020,7 +1015,7 @@ class NemotronHForCausalLM(
             Tuple containing:
             - conv_state_shape: Shape for convolutional state cache
             - temporal_state_shape: Shape for state space model cache
-            - x_cache/dt_cache/B_cache ring-buffer shapes (use_replayssm only)
+            - x_cache/B_cache/dt_cache and tracker shapes (use_replayssm only)
 
         """
         parallel_config = vllm_config.parallel_config
@@ -1037,9 +1032,10 @@ class NemotronHForCausalLM(
             state_size=hf_config.ssm_state_size,
             conv_kernel=hf_config.conv_kernel,
             num_spec=vllm_config.num_speculative_tokens,
+            mamba_ssm_cache_dtype=cache_config.mamba_ssm_cache_dtype,
         )
         if cache_config.use_replayssm:
-            base_shape = MambaStateShapeCalculator.append_replayssm_ring(
+            return MambaStateShapeCalculator.append_replayssm_ring(
                 base_shapes=base_shape,
                 n_groups=hf_config.n_groups,
                 tp_world_size=parallel_config.tensor_parallel_size,
@@ -1047,8 +1043,6 @@ class NemotronHForCausalLM(
                 backend=vllm_config.mamba_config.backend,
                 num_speculative_tokens=vllm_config.num_speculative_tokens,
             )
-        if os.getenv("BOLT36_INT8_STATE") == "1":
-            return (base_shape[0], packed_state_shape(base_shape[1]), *base_shape[2:])
         return base_shape
 
     @classmethod

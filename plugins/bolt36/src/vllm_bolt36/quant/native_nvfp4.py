@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepared native NVFP4 owners for Bolt shared experts on vLLM 0.35."""
+"""Prepared native NVFP4 owners for Bolt shared experts."""
 
 import torch
 

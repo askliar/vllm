@@ -522,7 +522,6 @@ class MambaCommit:
         layer_names: Sequence[str],
         kv_caches: Sequence[tuple[torch.Tensor, ...]],
         replay: bool = False,
-        replay_trackers: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
         """Take the caches (conv state, SSM state) of the Mamba2 tree layers;
         to be called after every allocation of the caches. With FlashInfer
@@ -570,7 +569,7 @@ class MambaCommit:
         self._state_bytes = ssm_state[0].numel() * ssm_state.element_size()
         self._conv_addr = address_table(conv_states)
         self._ssm_addr = address_table(ssm_states)
-        self._bind_rings(kv_caches, replay, replay_trackers)
+        self._bind_rings(kv_caches, replay)
         # The state indices of a step, int32 [num_reqs, N], per cache group.
         self._state_indices = _StepTable(
             kv_cache_config, layer_names, torch.int32, ssm_state.device
@@ -583,7 +582,6 @@ class MambaCommit:
 
     def _bind_rings(
         self, kv_caches: Sequence[tuple[torch.Tensor, ...]], replay: bool,
-        replay_trackers: Sequence[tuple[torch.Tensor, torch.Tensor]] | None,
     ) -> None:
         """Take the ReplaySSM rings and trackers of the layers, if `replay`."""
         self._replay = replay
@@ -595,11 +593,10 @@ class MambaCommit:
                 ("RING_LEN", "NUM_HEADS", "HEAD_DIM", "NUM_GROUPS", "STATE_SIZE"), 1
             )
             return
-        if replay_trackers is None or len(replay_trackers) != len(kv_caches):
-            raise ValueError("ReplaySSM commit requires the layer's external trackers")
+        # vLLM appends the same four states after BF16 or scaled INT8 SSM.
         rings = [
-            (caches[-3], caches[-1], caches[-2], *trackers)
-            for caches, trackers in zip(kv_caches, replay_trackers, strict=True)
+            (*caches[-4:-1], caches[-1][:, 0], caches[-1][:, 1])
+            for caches in kv_caches
         ]
         x_ring, b_ring, dt_ring, ring_start, committed = rings[0]
         supported = (
@@ -619,7 +616,7 @@ class MambaCommit:
             shapes = {(t.dtype, tuple(t.shape[1:])) for r in rings for t in r}
             raise ValueError(
                 "tree verification requires with ReplaySSM 16-bit x and B rings, "
-                "an fp32 dt ring of one length and external int32 ring trackers in one "
+                "an fp32 dt ring of one length and int32 ring trackers in one "
                 f"layout in all Mamba2 layers, got {sorted(shapes, key=str)}"
             )
         self._ring_addr = address_table([t for r in rings for t in r])

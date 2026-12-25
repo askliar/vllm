@@ -9,16 +9,6 @@ from .quant.phase_split import host_token_partition
 
 
 class BoltModelState(MambaHybridModelState):
-    def initialize_kv_cache(self, kv_cache_config, block_tables):
-        from .ssu_dispatch import initialize_mamba_ssu_backend
-
-        super().initialize_kv_cache(kv_cache_config, block_tables)
-        initialize_mamba_ssu_backend(
-            self.vllm_config.mamba_config,
-            kv_cache_config,
-            use_replayssm=self.vllm_config.cache_config.use_replayssm,
-        )
-
     def prepare_attn(self, input_batch, *args, **kwargs):
         self.model._bolt_host_partition = None
         # Capture batches have no drafts but are not real prompt prefills.

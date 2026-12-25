@@ -148,6 +148,8 @@ class TreeMambaMixer2(MambaMixer2):
         assert num_accepted_tokens is not None
         assert query_start_loc is not None
 
+        if len(self.in_proj_groups) == 1:
+            projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
             projected_states[:num_tokens],
             [self.tped_conv_size, self.tped_dt_size],
@@ -188,7 +190,7 @@ class TreeMambaMixer2(MambaMixer2):
         num_heads = self.num_heads // self.tp_size
         num_groups = self.n_groups // self.tp_size
         _TREE_SSU_KERNEL(
-            state=self.bolt_state,
+            state=self.kv_cache[1],
             x=hidden_states.view(num_tokens, num_heads, self.head_dim),
             dt=dt,
             A=self.A,
@@ -228,7 +230,7 @@ class TreeMambaMixer2(MambaMixer2):
         assert x.shape[0] == batch * self.num_nodes
         num_heads = self.num_heads // self.tp_size
         num_groups = self.n_groups // self.tp_size
-        x_cache, dt_cache, B_cache = self.kv_cache[-3:]
+        x_cache, B_cache, dt_cache = self.kv_cache[-4:-1]
 
         def rows(tensor: torch.Tensor, *shape: int) -> torch.Tensor:
             # The (batch, N, ...) operands of the stock call.
@@ -237,7 +239,7 @@ class TreeMambaMixer2(MambaMixer2):
         if self._replayssm_rand_seeds is not None:
             self._replayssm_rand_seeds.random_(0, 2**32)
         selective_state_update_replayssm_flashinfer(
-            self.bolt_state,
+            self.kv_cache[1],
             rows(x, num_heads, self.head_dim),
             rows(dt, num_heads)[..., None].expand(-1, -1, -1, self.head_dim),
             self.A[:, None, None]

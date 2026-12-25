@@ -1,4 +1,4 @@
-FROM vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56 AS runtime
+FROM vllm/vllm-openai:v0.36.0@sha256:690e6f539ad5745f0637f6eb0aff180733778e80c3a15fbed66952b131456aa2 AS runtime
 
 ARG FLASHINFER_COMMIT=cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf
 LABEL org.opencontainers.image.title="Bolt 3.6 day-0"
@@ -50,7 +50,7 @@ RUN --mount=type=bind,from=provider,source=/out,target=/provider \
     uv pip install --system --no-deps /provider/*.whl /cache/*.whl
 COPY --from=marlin /opt/bolt36/marlin.so /opt/bolt36/marlin.so
 ENV VLLM_PLUGINS="" VLLM_DISABLE_SHARED_EXPERTS_STREAM=1
-COPY pyproject.toml README.md /opt/bolt36-plugin/
+COPY pyproject.toml /opt/bolt36-plugin/
 COPY src /opt/bolt36-plugin/src
 RUN uv pip install --system --no-deps /opt/bolt36-plugin && \
     python3 -c "import flashinfer.experimental.bolt; assert flashinfer.__git_commit__ == '${FLASHINFER_COMMIT}'; import vllm_bolt36.marlin"

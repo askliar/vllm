@@ -155,9 +155,7 @@ class TreeVerifyMixin(DefaultModelState):
             if isinstance(commit, MambaCommit):
                 # With ReplaySSM the commit moves ring rows, not state slots.
                 commit.bind_kv_caches(
-                    kv_cache_config, layer_names, kv_caches, layers[0].use_replayssm,
-                    [(layer._replayssm_ring_start, layer._replayssm_prev_num_accepted)
-                     for layer in layers] if layers[0].use_replayssm else None,
+                    kv_cache_config, layer_names, kv_caches, layers[0].use_replayssm
                 )
             else:
                 commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
