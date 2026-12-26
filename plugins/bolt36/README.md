@@ -45,7 +45,7 @@ docker run --rm --gpus all --ipc host -p 127.0.0.1:8000:8000 \
   --kv-cache-dtype fp8 --attention-backend FLASHINFER --mamba-backend flashinfer \
   --use-replayssm --replayssm-buffer-len 16 --mamba-cache-dtype bfloat16 \
   --mamba-ssm-cache-dtype int8 --moe-backend b12x --linear-backend b12x \
-  --speculative-config '{"method":"bolt36_litetree","model":"/draft/dflash_n36_bolt_litetree_prq2","num_speculative_tokens":7,"attention_backend":"FLASHINFER"}' \
+  --speculative-config '{"method":"bolt36_litetree","model":"/draft/dflash_n36_bolt_litetree_prq2","num_speculative_tokens":7,"attention_backend":"TRITON_ATTN"}' \
   --compilation-config '{"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
   --max-num-batched-tokens 8192
 ```
