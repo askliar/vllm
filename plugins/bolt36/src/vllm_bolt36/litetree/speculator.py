@@ -151,6 +151,15 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         model = super().load_draft_model(target_model, target_attn_layer_names)
         if self.scorer == "correlator":
             return model
+        # LiteTree projects only the draft rows, excluding the graph's root.
+        query = getattr(model.lm_head, "b12x_nvfp4_plan_query", None)
+        if query is not None and self.num_speculative_steps < query.num_tokens:
+            from vllm.utils.b12x import b12x_plan_capacity, get_b12x_blockscaled
+
+            _, sizes = b12x_plan_capacity(self.vllm_config)
+            model.lm_head.b12x_nvfp4_plan = get_b12x_blockscaled().plan_regimes(
+                query, exact_m=tuple(sorted({*sizes, self.num_speculative_steps}))
+            )
         # The head network belongs to the target's model folder.
         from vllm_bolt36.models.nemotron_h.nvidia.tree_head import (
             TreeHeadConfig,
