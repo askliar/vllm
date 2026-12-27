@@ -42,8 +42,8 @@ Keep `IMAGE` set in the same terminal. If you built the image, run `hf auth logi
 
 ```bash
 export TARGET="$HOME/bolt36/target" DRAFT="$HOME/bolt36/draft"
-hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB --revision 82ae7d10129e5ad5e61e0914b9d85fc35a315cb0 --local-dir "$TARGET"
-hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB-LiteTree --revision ec0f892dfcef2cbda514260f304a496a722e31aa --local-dir "$DRAFT"
+hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB --local-dir "$TARGET"
+hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB-LiteTree --local-dir "$DRAFT"
 ```
 
 Start the container on the host.
