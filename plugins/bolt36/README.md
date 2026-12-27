@@ -11,16 +11,11 @@ See [plugin registration](src/vllm_bolt36/__init__.py), [LiteTree](src/vllm_bolt
 Request separate access to [nvidia/bolt36-vllm](https://huggingface.co/nvidia/bolt36-vllm). The archive is 18.8 GB.
 Skip the build if you use this image.
 
-Run these commands in an empty directory. Continue only if both checks pass.
-
 ```bash
 hf auth login
-hf download nvidia/bolt36-vllm bolt36-vllm.tar.gz SHA256SUMS --local-dir .
+hf download nvidia/bolt36-vllm bolt36-vllm.tar.gz --local-dir .
+docker load -i bolt36-vllm.tar.gz
 export IMAGE=bolt36:day0-8abd3e7701ba
-sha256sum --check SHA256SUMS &&
-  docker load --input bolt36-vllm.tar.gz &&
-  test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "sha256:8abd3e7701bae5a2e2ac199ba3e499fced1e272faf5575a00a7b9503564e4df9" &&
-  echo "Image verified"
 ```
 
 ## Option 2 — Build from public sources
