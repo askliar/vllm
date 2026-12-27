@@ -6,16 +6,31 @@ Inference requires access to both Hugging Face checkpoints.
 The image uses the unchanged vLLM 0.36.0 wheel, [FlashInfer](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf) with JIT cache and cubins, and vllm-bolt36 0.2.0.
 See [plugin registration](src/vllm_bolt36/__init__.py), [LiteTree](src/vllm_bolt36/litetree) and [Bolt megakernels](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf/flashinfer/experimental/bolt).
 
-## Get the plugin
+## Option 1 — Download the prebuilt image
+
+Request separate access to [nvidia/bolt36-vllm](https://huggingface.co/nvidia/bolt36-vllm). The archive is 18.8 GB.
+Skip the build if you use this image.
+
+Run these commands in an empty directory. Continue only if both checks pass.
+
+```bash
+hf auth login
+hf download nvidia/bolt36-vllm bolt36-vllm.tar.gz SHA256SUMS --local-dir .
+export IMAGE=bolt36:day0-8abd3e7701ba
+sha256sum --check SHA256SUMS &&
+  docker load --input bolt36-vllm.tar.gz &&
+  test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "sha256:8abd3e7701bae5a2e2ac199ba3e499fced1e272faf5575a00a7b9503564e4df9" &&
+  echo "Image verified"
+```
+
+## Option 2 — Build from public sources
 
 ```bash
 git clone --depth 1 --branch codex/bolt36-day0 https://github.com/askliar/vllm.git
 cd vllm/plugins/bolt36
 ```
 
-## Build from public sources
-
-The [Dockerfile](Dockerfile) uses `vllm/vllm-openai:v0.36.0` from Docker Hub. No NGC login or model weights required.
+The [Dockerfile](Dockerfile) uses `vllm/vllm-openai:v0.36.0` from Docker Hub. The build requires no model weights.
 Allow access to Docker Hub, GitHub, Ubuntu mirrors, PyPI and NVIDIA’s cubin host (`edge.urm.nvidia.com`).
 Build on GB10 with Docker BuildKit. Compiling the SM121a cache can take several hours.
 
@@ -28,10 +43,9 @@ The build compiles Marlin from [pinned vLLM sources](https://github.com/askliar/
 
 ## Run Bolt with LiteTree
 
-Keep `IMAGE` set in the same terminal.
+Keep `IMAGE` set in the same terminal. If you built the image, run `hf auth login` first.
 
 ```bash
-hf auth login
 export TARGET="$HOME/bolt36/target" DRAFT="$HOME/bolt36/draft"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB --revision 82ae7d10129e5ad5e61e0914b9d85fc35a315cb0 --local-dir "$TARGET"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB-LiteTree --revision ec0f892dfcef2cbda514260f304a496a722e31aa --local-dir "$DRAFT"
@@ -63,6 +77,7 @@ vllm serve /model --host 0.0.0.0 --served-model-name bolt \
 
 Set `VLLM_PLUGINS=bolt36` only for Bolt. Leave it unset for stock vLLM.
 The server uses native INT8 ReplaySSM with BF16 convolution state, FP8 KV and seven LiteTree draft tokens.
+The target uses FlashInfer. The drafter uses Triton.
 Allow about 40 minutes for the first launch on GB10.
 
 ## Check generation
