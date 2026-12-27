@@ -1,10 +1,13 @@
 # Nemotron 3.6 Bolt on DGX Spark (GB10)
 
-Use Linux ARM64, Docker, NVIDIA Container Toolkit, Python 3 and the Hugging Face CLI.
+Use Linux ARM64, Docker, NVIDIA Container Toolkit and the Hugging Face CLI.
 Both options require access to the two Hugging Face checkpoints for inference.
 
 The image uses the unchanged vLLM 0.35.0 wheel, [FlashInfer](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf) with JIT cache and cubins, and vllm-bolt36 0.1.1.
 See [plugin registration](src/vllm_bolt36/__init__.py), [LiteTree](src/vllm_bolt36/litetree) and [Bolt megakernels](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf/flashinfer/experimental/bolt).
+
+For vLLM 0.36.0, follow the [GB10 image instructions](https://huggingface.co/nvidia/bolt36-vllm). Request separate access to that repository.
+The NGC image and Dockerfile below use vLLM 0.35.0.
 
 ## Get the plugin sources
 
@@ -80,22 +83,11 @@ The first launch can take 20 minutes.
 
 ## Check generation
 
-In another terminal, run these commands from `plugins/bolt36` after startup.
+Run in another terminal after startup.
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
-python3 smoke.py
-```
-
-Check that `num_drafts` and `num_accepted_tokens` exceed zero.
-
-## Optional checks
-
-Stop the server first. Run these checks in the original terminal.
-
-```bash
-docker run --rm -i --entrypoint python3 "$IMAGE" - <check-wheel.py
-docker run --rm --gpus all -i --entrypoint python3 "$IMAGE" - <verify-cache.py
-docker run --rm --gpus all -i --entrypoint python3 "$IMAGE" - stock <activation.py
-docker run --rm --gpus all -i -e VLLM_PLUGINS=bolt36 --entrypoint python3 "$IMAGE" - enabled <activation.py
+curl -fsS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"bolt","prompt":"The capital of France is","temperature":0,"max_tokens":16}'
 ```
