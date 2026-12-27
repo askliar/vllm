@@ -35,11 +35,22 @@ hf auth login
 export TARGET="$HOME/bolt36/target" DRAFT="$HOME/bolt36/draft"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB --revision 82ae7d10129e5ad5e61e0914b9d85fc35a315cb0 --local-dir "$TARGET"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB-LiteTree --revision ec0f892dfcef2cbda514260f304a496a722e31aa --local-dir "$DRAFT"
-docker run --rm --gpus all --ipc host -p 127.0.0.1:8000:8000 \
+```
+
+Start the container on the host.
+
+```bash
+docker run --rm -it --gpus all --ipc host -p 127.0.0.1:8000:8000 \
   -e VLLM_PLUGINS=bolt36 \
   -v bolt36-day0-v036:/root/.cache \
   -v "$TARGET:/model:ro" -v "$DRAFT:/draft/dflash_n36_bolt_litetree_prq2:ro" \
-  --entrypoint vllm "$IMAGE" serve /model --host 0.0.0.0 --served-model-name bolt \
+  --entrypoint /bin/bash "$IMAGE"
+```
+
+Run this command inside the container.
+
+```bash
+vllm serve /model --host 0.0.0.0 --served-model-name bolt \
   --trust-remote-code --max-num-seqs 1 --seed 42 \
   --max-model-len 37000 --gpu-memory-utilization 0.8 \
   --kv-cache-dtype fp8 --attention-backend FLASHINFER --mamba-backend flashinfer \
