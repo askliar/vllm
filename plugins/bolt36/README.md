@@ -50,7 +50,6 @@ Start the container on the host.
 
 ```bash
 docker run --rm -it --gpus all --ipc host -p 127.0.0.1:8000:8000 \
-  -e VLLM_PLUGINS=bolt36 \
   -v bolt36-day0-v036:/root/.cache \
   -v "$TARGET:/model:ro" -v "$DRAFT:/draft/dflash_n36_bolt_litetree_prq2:ro" \
   --entrypoint /bin/bash "$IMAGE"
@@ -59,7 +58,7 @@ docker run --rm -it --gpus all --ipc host -p 127.0.0.1:8000:8000 \
 Run this command inside the container.
 
 ```bash
-vllm serve /model --host 0.0.0.0 --served-model-name bolt \
+VLLM_PLUGINS=bolt36 vllm serve /model --host 0.0.0.0 --served-model-name bolt \
   --trust-remote-code --max-num-seqs 1 --seed 42 \
   --max-model-len 37000 --gpu-memory-utilization 0.8 \
   --kv-cache-dtype fp8 --attention-backend FLASHINFER --mamba-backend flashinfer \
