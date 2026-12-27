@@ -80,7 +80,9 @@ Run in another terminal after startup.
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
-curl -fsS http://127.0.0.1:8000/v1/completions \
+curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"bolt","prompt":"The capital of France is","temperature":0,"max_tokens":16}'
+  -d '{"model":"bolt","messages":[{"role":"user","content":"What is the capital of France? Return only the city name."}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":false}}'
 ```
+
+The response should contain `Paris` in `choices[0].message.content`.
