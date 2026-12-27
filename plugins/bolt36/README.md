@@ -6,7 +6,7 @@ Both options require access to the two Hugging Face checkpoints for inference.
 The image uses the unchanged vLLM 0.35.0 wheel, [FlashInfer](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf) with JIT cache and cubins, and vllm-bolt36 0.1.1.
 See [plugin registration](src/vllm_bolt36/__init__.py), [LiteTree](src/vllm_bolt36/litetree) and [Bolt megakernels](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf/flashinfer/experimental/bolt).
 
-## Get the launcher
+## Get the plugin sources
 
 ```bash
 git clone --depth 1 --branch codex/bolt36-day0 https://github.com/askliar/vllm.git
@@ -45,10 +45,35 @@ hf auth login
 export TARGET="$HOME/bolt36/target" DRAFT="$HOME/bolt36/draft"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB --revision 82ae7d10129e5ad5e61e0914b9d85fc35a315cb0 --local-dir "$TARGET"
 hf download nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-24GB-LiteTree --revision ec0f892dfcef2cbda514260f304a496a722e31aa --local-dir "$DRAFT"
-bash run.sh "$TARGET" "$DRAFT"
 ```
 
-The launcher sets `VLLM_PLUGINS=bolt36` and uses the checkpoint architecture without an override.
+Start the container on the host.
+
+```bash
+docker run --rm -it --gpus all --ipc host -p 127.0.0.1:8000:8000 \
+  -e VLLM_PLUGINS=bolt36 -e BOLT36_INT8_STATE=1 -e VLLM_USE_V2_MODEL_RUNNER=1 -e HF_HUB_OFFLINE=1 \
+  -e PRQ2_GB10_DECODE=1 -e VLLM_B12X_BF16_PREFILL_GATE=1 \
+  -e VLLM_DISABLE_SHARED_EXPERTS_STREAM=1 \
+  -v bolt36-day0-24c66b2325bd:/root/.cache \
+  -v "$TARGET:/model:ro" -v "$DRAFT:/draft/dflash_n36_bolt_litetree_prq2:ro" \
+  --entrypoint /bin/bash "$IMAGE"
+```
+
+Run this command inside the container.
+
+```bash
+vllm serve /model --host 0.0.0.0 --served-model-name bolt \
+  --trust-remote-code --language-model-only --max-num-seqs 1 --seed 42 \
+  --no-enable-prefix-caching --max-model-len 37000 --gpu-memory-utilization 0.8 \
+  --kv-cache-dtype fp8 --attention-backend FLASHINFER --mamba-backend flashinfer \
+  --use-replayssm --replayssm-buffer-len 16 --mamba-cache-dtype bfloat16 \
+  --mamba-ssm-cache-dtype bfloat16 --moe-backend b12x --linear-backend b12x \
+  --speculative-config '{"method":"bolt36_litetree","model":"/draft/dflash_n36_bolt_litetree_prq2","num_speculative_tokens":7,"attention_backend":"TRITON_ATTN"}' \
+  --compilation-config '{"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
+  --max-num-batched-tokens 8192
+```
+
+The Docker command sets `VLLM_PLUGINS=bolt36` and uses the checkpoint architecture without an override.
 Leave `VLLM_PLUGINS` unset for stock vLLM.
 The server uses one GPU, one request at a time, seven draft tokens, FP8 KV and INT8 ReplaySSM.
 The first launch can take 20 minutes.
