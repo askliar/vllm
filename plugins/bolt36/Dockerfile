@@ -23,15 +23,19 @@ RUN uv pip install --system setuptools==80.10.2 packaging==26.4 build==1.6.1 whe
 # The stock cache wheels target a different FlashInfer revision.
 RUN uv pip uninstall --system $(python3 -c "import importlib.metadata as m; print(*(d.name for d in m.distributions() if d.name.startswith(('flashinfer-jit-cache','flashinfer-cubin'))))")
 
-FROM runtime AS provider
+FROM runtime AS cache-arm64
+ENV FLASHINFER_JIT_CACHE_PROVIDER_ARCHS=12.1a
+FROM runtime AS cache-amd64
+ENV FLASHINFER_JIT_CACHE_PROVIDER_ARCHS=12.0a
+
+FROM cache-${TARGETARCH} AS provider
 ENV CPLUS_INCLUDE_PATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include:/usr/local/lib/python3.14/dist-packages/nvidia/cusparselt/include:/usr/local/lib/python3.14/dist-packages/nvidia/nccl/include
-ENV FLASHINFER_JIT_CACHE_PROVIDER_ARCH=12.1a FLASHINFER_JIT_CACHE_PROVIDER_ARCHS=12.1a MAX_JOBS=7 FLASHINFER_NVCC_THREADS=1
-RUN --mount=type=cache,target=/opt/flashinfer/build/aot-providers/sm121a,sharing=locked \
+ENV FLASHINFER_JIT_CACHE_PROVIDER_ARCH=${FLASHINFER_JIT_CACHE_PROVIDER_ARCHS} MAX_JOBS=7 FLASHINFER_NVCC_THREADS=1
+RUN --mount=type=cache,target=/opt/flashinfer/build/aot-providers,sharing=locked \
     mkdir /out && cd /opt/flashinfer/flashinfer-jit-cache-provider && \
     python3 -c 'import build_backend; build_backend.build_wheel("/out")'
 
-FROM runtime AS cache
-ENV FLASHINFER_JIT_CACHE_PROVIDER_ARCHS=12.1a
+FROM cache-${TARGETARCH} AS cache
 RUN mkdir /out && cd /opt/flashinfer/flashinfer-jit-cache && \
     python3 -c 'import build_backend; build_backend.build_wheel("/out")' && \
     cd ../flashinfer-cubin && python3 -c 'import build_backend; build_backend.build_wheel("/out")'
@@ -44,11 +48,15 @@ RUN git init /build/repo && \
     python3 /build/build_marlin.py stage /build/repo /build/marlin-src && \
     python3 /build/build_marlin.py build /build/marlin-src /opt/bolt36/marlin.so
 
-FROM runtime AS day0
+# Only the SM121 path loads the custom Marlin extension.
+FROM runtime AS base-arm64
+COPY --from=marlin /opt/bolt36/marlin.so /opt/bolt36/marlin.so
+FROM runtime AS base-amd64
+
+FROM base-${TARGETARCH} AS day0
 RUN --mount=type=bind,from=provider,source=/out,target=/provider \
     --mount=type=bind,from=cache,source=/out,target=/cache \
     uv pip install --system --no-deps /provider/*.whl /cache/*.whl
-COPY --from=marlin /opt/bolt36/marlin.so /opt/bolt36/marlin.so
 ENV VLLM_PLUGINS="" VLLM_DISABLE_SHARED_EXPERTS_STREAM=1
 COPY pyproject.toml /opt/bolt36-plugin/
 COPY src /opt/bolt36-plugin/src

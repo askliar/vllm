@@ -1647,6 +1647,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                     and self.group_size in (16, 128)
                     and self.prefix.endswith(".shared_experts.down_proj")
                     and prefill_global is None
+                    and ordinary_prefill_device(layer.weight.device)
                     and weight_scale_2 is not None
                     and getattr(
                         getattr(get_b12x_blockscaled(), "plan_regimes", None),

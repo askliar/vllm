@@ -1,12 +1,13 @@
-# Nemotron 3.6 Bolt on DGX Spark (GB10)
+# Nemotron 3.6 Bolt on DGX Spark and RTX PRO 6000 Blackwell
 
-Use Linux ARM64, Docker, NVIDIA Container Toolkit, Python 3 and the Hugging Face CLI.
+Use Linux ARM64 on DGX Spark or Linux AMD64 on RTX PRO 6000 Blackwell.
+Install Docker, NVIDIA Container Toolkit, Python 3 and the Hugging Face CLI.
 Inference requires access to both Hugging Face checkpoints.
 
 The image uses the unchanged vLLM 0.36.0 wheel, [FlashInfer](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf) with JIT cache and cubins, and vllm-bolt36 0.2.0.
 See [plugin registration](src/vllm_bolt36/__init__.py), [LiteTree](src/vllm_bolt36/litetree) and [Bolt megakernels](https://github.com/askliar/flashinfer/tree/cd0779bcdc0c3b4e8b5a0c477c85f5090a0efebf/flashinfer/experimental/bolt).
 
-## Option 1 — Download the prebuilt image
+## Option 1 — Download the prebuilt DGX Spark image (ARM64)
 
 Request separate access to [nvidia/bolt36-vllm](https://huggingface.co/nvidia/bolt36-vllm). The archive is 18.8 GB.
 Skip the build if you use this image.
@@ -27,14 +28,15 @@ cd vllm/plugins/bolt36
 
 The [Dockerfile](Dockerfile) uses `vllm/vllm-openai:v0.36.0` from Docker Hub. The build requires no model weights.
 Allow access to Docker Hub, GitHub, Ubuntu mirrors, PyPI and NVIDIA’s cubin host (`edge.urm.nvidia.com`).
-Build on GB10 with Docker BuildKit. Compiling the SM121a cache can take several hours.
+Build on the target machine with Docker BuildKit. The build selects SM121a for ARM64 and SM120a for AMD64.
+Compiling the FlashInfer cache can take several hours.
 
 ```bash
 export IMAGE=bolt36:standalone
-docker build --platform linux/arm64 --network host --progress plain -t "$IMAGE" .
+docker build --network host --progress plain -t "$IMAGE" .
 ```
 
-The build compiles Marlin from [pinned vLLM sources](https://github.com/askliar/vllm/tree/a1829ac69e6bc888c89a7770902c320ed5e979de) and packages the FlashInfer JIT cache and cubins.
+Both builds include the FlashInfer JIT cache and cubins. Only ARM64 compiles the custom Marlin extension from [pinned vLLM sources](https://github.com/askliar/vllm/tree/a1829ac69e6bc888c89a7770902c320ed5e979de).
 
 ## Run Bolt with LiteTree
 
